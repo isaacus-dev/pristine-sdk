@@ -1,0 +1,83 @@
+// File generated from our OpenAPI spec by Pristine SDK. See CONTRIBUTING.md for details.
+
+import { stringify } from '@{ package }@/internal/qs';
+import { combine, encode, merge } from '@{ package }@/internal/qs/utils';
+
+describe('stringify', () => {
+  test('writes each array format', () => {
+    const query = { a: ['b', 'c'] };
+
+    expect(stringify(query)).toBe('a%5B0%5D=b&a%5B1%5D=c');
+    expect(stringify(query, { arrayFormat: 'brackets' })).toBe('a%5B%5D=b&a%5B%5D=c');
+    expect(stringify(query, { arrayFormat: 'repeat' })).toBe('a=b&a=c');
+    expect(stringify(query, { arrayFormat: 'comma' })).toBe('a=b%2Cc');
+    expect(stringify(query, { arrayFormat: 'comma', encodeValuesOnly: true })).toBe('a=b,c');
+    expect(stringify({ a: ['b'] }, { arrayFormat: 'comma', commaRoundTrip: true })).toBe('a%5B%5D=b');
+    expect(stringify(query, { indices: false })).toBe('a=b&a=c');
+  });
+
+  test('writes nested objects with brackets or dots', () => {
+    const query = { a: { b: { c: 'd' } }, 'e.f': 'g' };
+
+    expect(stringify(query, { encode: false })).toBe('a[b][c]=d&e.f=g');
+    expect(stringify(query, { encode: false, allowDots: true })).toBe('a.b.c=d&e.f=g');
+    expect(stringify({ 'name.obj': { first: 'John' } }, { allowDots: true, encodeDotInKeys: true })).toBe(
+      'name%252Eobj.first=John',
+    );
+  });
+
+  test('writes null, undefined, and empty arrays as asked', () => {
+    expect(stringify({ a: null, b: undefined, c: [] })).toBe('a=');
+    expect(stringify({ a: null }, { strictNullHandling: true })).toBe('a');
+    expect(stringify({ a: null, b: 'c' }, { skipNulls: true })).toBe('b=c');
+    expect(stringify({ a: [], b: 'c' }, { allowEmptyArrays: true, encode: false })).toBe('a[]&b=c');
+  });
+
+  test('encodes as UTF-8 or ISO-8859-1, with a space in either format', () => {
+    expect(stringify({ a: 'b c', 'ä': '€' })).toBe('a=b%20c&%C3%A4=%E2%82%AC');
+    expect(stringify({ a: 'b c' }, { format: 'RFC1738' })).toBe('a=b+c');
+    expect(stringify({ a: '€' }, { charset: 'iso-8859-1' })).toBe('a=%26%238364%3B');
+    expect(stringify({ a: 'b' }, { charsetSentinel: true, addQueryPrefix: true })).toBe('?utf8=%E2%9C%93&a=b');
+  });
+
+  test('applies a filter, a sort, a date writer, and an encoder', () => {
+    const date = new Date(Date.UTC(2026, 0, 2));
+
+    expect(stringify({ a: 'b', c: 'd', e: 'f' }, { filter: ['e', 'a'] })).toBe('e=f&a=b');
+    expect(stringify({ b: 1, a: 2 }, { sort: (x, y) => String(x).localeCompare(String(y)) })).toBe('a=2&b=1');
+    expect(stringify({ a: date }, { serializeDate: (value) => String(value.getTime()) })).toBe('a=1767312000000');
+    expect(stringify({ a: 'b' }, { encoder: (text) => String(text).toUpperCase() })).toBe('A=B');
+    expect(stringify({ a: 'b', c: 'd' }, { filter: (prefix, value) => (prefix === 'c' ? undefined : value) })).toBe(
+      'a=b',
+    );
+  });
+
+  test('refuses an object that contains itself, but not one that appears twice', () => {
+    const shared = { b: 'c' };
+    const loop: Record<string, unknown> = {};
+    loop['self'] = loop;
+
+    expect(stringify({ x: shared, y: shared }, { encode: false })).toBe('x[b]=c&y[b]=c');
+    expect(() => stringify({ loop })).toThrow('Cyclic object value');
+  });
+
+  test('refuses options it cannot follow', () => {
+    expect(() => stringify({}, { encoder: 'x' as any })).toThrow(TypeError);
+    expect(() => stringify({}, { charset: 'latin1' as any })).toThrow(TypeError);
+    expect(() => stringify({}, { format: 'RFC0' as any })).toThrow(TypeError);
+    expect(() => stringify({}, { allowEmptyArrays: 'yes' as any })).toThrow(TypeError);
+  });
+});
+
+describe('utils', () => {
+  test('encode keeps unreserved characters and writes the rest as UTF-8', () => {
+    expect(encode('a-_.~ (/)😀')).toBe('a-_.~%20%28%2F%29%F0%9F%98%80');
+    expect(encode('()', undefined, 'utf-8', 'value', 'RFC1738')).toBe('()');
+  });
+
+  test('merge and combine join values as a query read twice would', () => {
+    expect(merge({ a: 'b' }, { a: 'c' })).toEqual({ a: ['b', 'c'] });
+    expect(merge(['a'], { b: 'c' })).toEqual({ 0: 'a', b: 'c' });
+    expect(combine([1], 2)).toEqual([1, 2]);
+  });
+});

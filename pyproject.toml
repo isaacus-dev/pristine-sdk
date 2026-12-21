@@ -1,0 +1,186 @@
+[project]
+name = "pristine-sdk"
+version = "0.1.0"
+authors = [{ name = "Isaacus", email = "support@isaacus.com" }]
+description = "Generates Python and TypeScript SDKs from an OpenAPI spec and a config."
+readme = "README.md"
+requires-python = ">=3.12"
+license = "LicenseRef-MITNC-1.0"
+license-files = ["LICENSE"]
+keywords = ["openapi", "sdk", "sdk-generator", "code-generation", "python", "typescript"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Software Development :: Code Generators",
+    "Typing :: Typed",
+]
+dependencies = ["jinja2>=3.1.6", "msgspec>=0.20.0", "orjson>=3.11.5", "pyyaml>=6.0.3"]
+
+[project.scripts]
+pristine-sdk = "pristine_sdk.cli:main"
+
+[dependency-groups]
+dev = ["ipykernel", "ruff>=0.15.20"]
+test = ["pytest>=9.1,<10", "coverage>=7.15,<8"]
+
+[project.urls]
+Homepage = "https://github.com/isaacus-dev/pristine-sdk"
+Documentation = "https://github.com/isaacus-dev/pristine-sdk/blob/main/README.md"
+Issues = "https://github.com/isaacus-dev/pristine-sdk/issues"
+Source = "https://github.com/isaacus-dev/pristine-sdk"
+Changelog = "https://github.com/isaacus-dev/pristine-sdk/blob/main/CHANGELOG.md"
+
+[tool.uv]
+# Install every dependency group by default, so that a bare `uv sync` gives a working development and test environment without extra flags.
+default-groups = "all"
+
+[tool.ruff]
+# Constrain linting and formatting to this project's own code so that repo-wide runs (eg, `ruff check --fix .`) can never touch anything else, such as migrations, notebooks, and scripts. The `exclude` list below only catches directories someone thought to name in advance; this whitelist catches everything nobody thought of. Add a path here when the project grows a directory whose code should be styled.
+include = ["src/**/*.py", "tests/**/*.py"]
+exclude = [
+    "__pycache__",
+    "develop-eggs",
+    "eggs",
+    ".eggs",
+    "wheels",
+    "htmlcov",
+    ".tox",
+    ".nox",
+    ".coverage",
+    ".cache",
+    ".pytest_cache",
+    ".ipynb_checkpoints",
+    ".mypy_cache",
+    ".pybuilder",
+    "__pypackages__",
+    ".env",
+    ".venv",
+    "venv",
+    "env",
+    "ENV",
+    "env.bak",
+    "venv.bak",
+    ".archive",
+    ".persist_cache",
+    "site-packages",
+    "node_modules",
+    "dist",
+    "build",
+    "dist-info",
+    "egg-info",
+    ".hatchling",
+    ".bzr",
+    ".direnv",
+    ".git",
+    ".git-rewrite",
+    ".hg",
+    ".pants.d",
+    ".pytype",
+    ".ruff_cache",
+    ".svn",
+    ".vscode",
+    "_build",
+    "buck-out",
+    "migrations",
+    "target",
+    "bin",
+    "lib",
+    "lib64",
+    "include",
+    "share",
+    "var",
+    "tmp",
+    "temp",
+    "logs",
+    "secret",
+    "secrets",
+    "keys",
+    "wandb",
+    "unsloth_compiled_cache"
+]
+line-length = 120
+indent-width = 4
+target-version = "py312"
+
+[tool.ruff.lint]
+# The families below the first line are the ones the house style delegates to ruff rather than reimplementing: a boolean passed positionally, comprehension nits, commented-out code, trailing whitespace, a stale or blanket suppression, naming, narrow refactors, the shape of a TODO, a `zip()` that never chose whether its inputs must match in length, the modernisation family, shadowed builtins, missing docstrings on public names, and parameters nothing reads.
+select = [
+    "E4", "E7", "E9", "F", "I",
+    "A", "ARG", "B905", "C4", "D101", "D102", "D103", "FBT", "N804", "N805", "N812", "N818",
+    "PGH", "PLR0402", "PLR1704", "PLR1711", "PLR1714", "PLR5501", "RUF100", "TD006",
+    "UP", "W291", "W293",
+]
+fixable = ["ALL"]
+unfixable = []
+# Each of these was measured against the house style and rejected. `D202` and `D209` are the two that matter most: they demand the opposite of house style, which puts a blank line after a docstring and closes it on its last line of text. The rest misfire on properties, on format parsers, on transcribed specification names, on deliberate naive datetimes, or on limits tuned for ordinary application code.
+ignore = [
+    "E741",
+    "D105", "D107", "D202", "D209", "D401", "DTZ", "N816", "PERF401",
+    "PLR0911", "PLR0912", "PLR0913", "PLR0915", "PLR0917", "PLR2004", "RET504", "SIM102", "SLF001", "TC",
+    "TD002", "TD003", "TD004", "TD005", "TD007",
+]
+
+[tool.ruff.lint.isort]
+length-sort = true
+section-order = [
+    "future",
+    "standard-library",
+    "first-party",
+    "third-party",
+    "local-folder",
+]
+lines-between-types = 1
+order-by-type = false
+combine-as-imports = true
+known-first-party = ['_parent']
+
+[tool.ruff.lint.flake8-builtins]
+# `id` is a real field name across Isaacus codebases, and Python's `id()` is an object-identity primitive that appears essentially nowhere, so naming an argument after the field it sets reads better than avoiding the collision. `all` is exempt too, as the house style allows. `format`, `type`, `list`, `dict`, `filter` and `input` are used constantly and are not exempt.
+builtins-ignorelist = ["id", "all"]
+
+[tool.ruff.lint.pep8-naming]
+# A control-flow signal is not a failure, so naming one `...SignalError` would be a lie.
+extend-ignore-names = ["*Exception", "*Signal"]
+
+[tool.ruff.lint.per-file-ignores]
+"__init__.py" = ["F401"]
+# A test needs no docstring on every function, and an unused argument in a test is usually a fixture.
+"tests/**" = ["D101", "D102", "D103", "ARG"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+skip-magic-trailing-comma = false
+line-ending = "auto"
+
+[tool.pytest.ini_options]
+minversion = "9.1"
+testpaths = ["tests"]
+# `.` lets a test import a sibling helper module as `tests.helper`. `src` lets tests import the package when running without an editable install.
+pythonpath = [".", "src"]
+addopts = ["--import-mode=importlib", "-ra"]
+# A misspelled marker or config option becomes an error rather than something that silently matches nothing, and a dependency's deprecation warning fails a test rather than scrolling past.
+strict_markers = true
+strict_config = true
+filterwarnings = ["error"]
+markers = ["slow: deliberately excluded from the fast development run"]
+
+[tool.coverage.run]
+branch = true
+relative_files = true
+source = ["pristine_sdk"]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+
+[build-system]
+requires = ["uv_build>=0.10.12,<0.11.0"]
+build-backend = "uv_build"

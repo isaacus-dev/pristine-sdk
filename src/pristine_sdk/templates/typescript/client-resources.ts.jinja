@@ -1,0 +1,38 @@
+{{ header }}
+import { Base{{ client }} } from './base-client';
+import * as Opts from './internal/request-options';
+import * as API from './resources/index';
+{% for line in imports %}
+{{ line }}
+{% endfor %}
+
+export type { ClientOptions } from './base-client';
+export type { Logger, LogLevel } from './internal/utils/log';
+
+/**
+ * API Client for interfacing with the {{ client }} API.
+ */
+export class {{ client }} extends Base{{ client }} {
+  static {{ client }} = this;
+{% for resource in resources %}
+
+{% if resource.doc %}
+{{ resource.doc }}
+{% endif %}
+  {{ resource.field }}: API.{{ resource.cls }} = new API.{{ resource.cls }}(this);
+{% endfor %}
+}
+{% if resources %}
+
+{% endif %}
+{% for resource in resources %}
+{{ client }}.{{ resource.member }} = {{ resource.local }};
+{% endfor %}
+
+export declare namespace {{ client }} {
+  export type RequestOptions = Opts.RequestOptions;
+{% for block in namespace %}
+
+  {{ block }}
+{% endfor %}
+}

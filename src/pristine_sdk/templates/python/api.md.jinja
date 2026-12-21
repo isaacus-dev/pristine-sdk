@@ -1,0 +1,17 @@
+{{ "#" * level }} {{ section.title }}
+{% if section.types %}
+
+Types:
+
+```python
+from {{ section.types_module }} import {{ section.types | join(", ") }}
+```
+{% endif %}
+{% if section.methods %}
+
+Methods:
+
+{% for method in section.methods %}
+{{ method.line }}
+{% endfor %}
+{% endif %}

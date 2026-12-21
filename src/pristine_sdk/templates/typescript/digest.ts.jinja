@@ -1,0 +1,153 @@
+{{ header }}
+/**
+ * The parameters of a `Digest` challenge from a `WWW-Authenticate` header, by lower-case name.
+ */
+export type DigestChallenge = Record<string, string>;
+
+/**
+ * Reads the `Digest` challenge of a `WWW-Authenticate` header, if it has one with a nonce.
+ */
+export function parseDigestChallenge(header: string | null): DigestChallenge | undefined {
+  const start = header?.search(/(^|,\s*)Digest\s/i) ?? -1;
+  if (header == null || start < 0) {
+    return undefined;
+  }
+
+  const challenge: DigestChallenge = {};
+  const pattern = /([a-z0-9_-]+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^\s,]*))/gi;
+  pattern.lastIndex = header.indexOf('Digest', start) + 'Digest'.length;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(header)) !== null) {
+    const name = match[1]!.toLowerCase();
+    if (name in challenge) {
+      break;
+    }
+    challenge[name] = match[2] != null ? match[2].replace(/\\(.)/g, '$1') : match[3]!;
+  }
+
+  return challenge['nonce'] == null ? undefined : challenge;
+}
+
+/**
+ * Returns the `Authorization` header that answers a `Digest` challenge for one request.
+ */
+export async function digestAuthorization({
+  username,
+  password,
+  method,
+  uri,
+  challenge,
+  count,
+}: {
+  username: string;
+  password: string;
+  method: string;
+  uri: string;
+  challenge: DigestChallenge;
+  count: number;
+}): Promise<string> {
+  const algorithm = challenge['algorithm'] ?? 'MD5';
+  const base = algorithm.toUpperCase().replace(/-SESS$/, '');
+  const hash = HASHES[base];
+  if (hash == null) {
+    throw new Error(`Unsupported digest algorithm: ${algorithm}`);
+  }
+
+  const realm = challenge['realm'] ?? '';
+  const nonce = challenge['nonce']!;
+  const qop = challenge['qop']
+    ?.split(',')
+    .map((value) => value.trim())
+    .includes('auth')
+    ? 'auth'
+    : undefined;
+  const nc = count.toString(16).padStart(8, '0');
+  const cnonce = randomHex(16);
+
+  let ha1 = await hash(`${username}:${realm}:${password}`);
+  if (/-SESS$/i.test(algorithm)) {
+    ha1 = await hash(`${ha1}:${nonce}:${cnonce}`);
+  }
+  const ha2 = await hash(`${method.toUpperCase()}:${uri}`);
+  const response = await hash(qop ? `${ha1}:${nonce}:${nc}:${cnonce}:${qop}:${ha2}` : `${ha1}:${nonce}:${ha2}`);
+
+  const parts = [
+    `username="${quoted(username)}"`,
+    `realm="${quoted(realm)}"`,
+    `nonce="${quoted(nonce)}"`,
+    `uri="${quoted(uri)}"`,
+    `algorithm=${algorithm}`,
+    `response="${response}"`,
+  ];
+  if (challenge['opaque'] != null) {
+    parts.push(`opaque="${quoted(challenge['opaque'])}"`);
+  }
+  if (qop) {
+    parts.push(`qop=${qop}`, `nc=${nc}`, `cnonce="${cnonce}"`);
+  }
+
+  return `Digest ${parts.join(', ')}`;
+}
+
+function quoted(value: string): string {
+  return value.replace(/(["\\])/g, '\\$1');
+}
+
+function randomHex(bytes: number): string {
+  const values = new Uint8Array(bytes);
+  (globalThis as any).crypto.getRandomValues(values);
+  return Array.from(values, (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+function subtle(name: string): (text: string) => Promise<string> {
+  return async (text) => {
+    const digest = await (globalThis as any).crypto.subtle.digest(name, new TextEncoder().encode(text));
+    return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
+  };
+}
+
+const HASHES: Record<string, (text: string) => Promise<string>> = {
+  MD5: async (text) => md5(new TextEncoder().encode(text)),
+  SHA: subtle('SHA-1'),
+  'SHA-256': subtle('SHA-256'),
+  'SHA-512': subtle('SHA-512'),
+};
+
+const SHIFTS = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21];
+const SINES = Array.from({ length: 64 }, (_, index) => Math.floor(Math.abs(Math.sin(index + 1)) * 2 ** 32) >>> 0);
+
+/**
+ * Returns the MD5 hash of bytes as lower-case hex, which Web Crypto does not provide.
+ */
+function md5(input: Uint8Array): string {
+  const length = ((input.length + 8) >>> 6) + 1;
+  const words = new Uint32Array(length * 16);
+  for (let index = 0; index < input.length; index++) {
+    words[index >>> 2]! |= input[index]! << ((index % 4) * 8);
+  }
+  words[input.length >>> 2]! |= 0x80 << ((input.length % 4) * 8);
+  words[length * 16 - 2] = (input.length * 8) >>> 0;
+  words[length * 16 - 1] = Math.floor(input.length / 0x20000000);
+
+  let [a0, b0, c0, d0] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476];
+  for (let block = 0; block < words.length; block += 16) {
+    let [a, b, c, d] = [a0, b0, c0, d0];
+    for (let step = 0; step < 64; step++) {
+      const round = step >>> 4;
+      const [f, g] =
+        round === 0 ? [(b & c) | (~b & d), step]
+        : round === 1 ? [(d & b) | (~d & c), (5 * step + 1) % 16]
+        : round === 2 ? [b ^ c ^ d, (3 * step + 5) % 16]
+        : [c ^ (b | ~d), (7 * step) % 16];
+      const sum = (a + f + SINES[step]! + words[block + g]!) | 0;
+      const shift = SHIFTS[round * 4 + (step % 4)]!;
+      [a, d, c] = [d, c, b];
+      b = (b + ((sum << shift) | (sum >>> (32 - shift)))) | 0;
+    }
+    [a0, b0, c0, d0] = [(a0 + a) | 0, (b0 + b) | 0, (c0 + c) | 0, (d0 + d) | 0];
+  }
+
+  return [a0, b0, c0, d0]
+    .map((word) => Array.from({ length: 4 }, (_, index) => ((word >>> (index * 8)) & 0xff).toString(16).padStart(2, '0')).join(''))
+    .join('');
+}

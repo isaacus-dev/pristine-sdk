@@ -1,0 +1,54 @@
+// File generated from our OpenAPI spec by Pristine SDK. See CONTRIBUTING.md for details.
+
+import type { Format } from './formats';
+
+export type { Format };
+
+export type DefaultEncoder = (text: any, defaultEncoder?: any, charset?: string) => string;
+
+export type StringifyOptions = {
+  /** The text between pairs, `&` by default. */
+  delimiter?: string;
+  /** Whether a nested key is written `a.b` rather than `a[b]`. */
+  allowDots?: boolean;
+  /** Whether a `.` in a key is written `%2E`. */
+  encodeDotInKeys?: boolean;
+  /** Whether `null` is written as a key without `=`. */
+  strictNullHandling?: boolean;
+  /** Whether a `null` value is left out. */
+  skipNulls?: boolean;
+  /** Whether keys and values are percent-encoded, as they are by default. */
+  encode?: boolean;
+  /** Encodes a key or value in place of the default encoder. */
+  encoder?: (
+    text: any,
+    defaultEncoder: DefaultEncoder,
+    charset: string,
+    type: 'key' | 'value',
+    format?: Format,
+  ) => string;
+  /** The keys written, or a function that returns the value written for each key. */
+  filter?: Array<PropertyKey> | ((prefix: PropertyKey, value: any) => any);
+  /** How an array is written: `a[0]=b`, `a[]=b`, `a=b`, or `a=b,c`. */
+  arrayFormat?: 'indices' | 'brackets' | 'repeat' | 'comma';
+  /** Whether an array is written with indices, where `arrayFormat` is not given. */
+  indices?: boolean;
+  /** Orders the keys. */
+  sort?: ((a: PropertyKey, b: PropertyKey) => number) | null;
+  /** Writes a date. */
+  serializeDate?: (date: Date) => string;
+  /** How a space is written. */
+  format?: Format;
+  /** Whether only values are encoded, not keys. */
+  encodeValuesOnly?: boolean;
+  /** Whether the query starts with `?`. */
+  addQueryPrefix?: boolean;
+  /** The character set values are encoded in. */
+  charset?: 'utf-8' | 'iso-8859-1';
+  /** Whether the query starts with a `utf8` pair that names its character set. */
+  charsetSentinel?: boolean;
+  /** Whether an empty array is written as `a[]`. */
+  allowEmptyArrays?: boolean;
+  /** Whether a comma-separated array of one item is written `a[]=b`, so that it reads back as an array. */
+  commaRoundTrip?: boolean;
+};

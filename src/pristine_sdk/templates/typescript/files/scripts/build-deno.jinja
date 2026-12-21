@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+
+set -exuo pipefail
+
+cd "$(dirname "$0")/.."
+
+# JSR publishes the TypeScript source itself, whose relative imports name their files in full.
+rm -rf dist-deno
+cp -rp src dist-deno
+cp README.md dist-deno
+[ -e LICENSE ] && cp LICENSE dist-deno
+node scripts/utils/make-deno.cjs dist-deno @{ jsr_name }@

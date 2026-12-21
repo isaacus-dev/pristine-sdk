@@ -1,0 +1,79 @@
+organization:
+  name: shelf
+  contact: help@shelf.example
+  security_policy_url: https://shelf.example/security
+  security_policy_terms: Reports are covered by the shelf terms.
+  upload_spec: false
+targets:
+  python:
+    package_name: shelf
+  typescript:
+    package_name: shelf
+environments:
+  production: https://api.shelf.example
+client_settings:
+  opts:
+    api_key:
+      type: string
+      read_env: SHELF_API_KEY
+      auth: {security_scheme: Bearer}
+    beta:
+      type: boolean
+      nullable: true
+      send_in_header: X-Beta
+  response_headers:
+    X-Shelf-Trace: trace
+multipart_settings:
+  array_format: repeat
+constants:
+  package:
+    DEFAULT_SHELF: main
+pagination:
+  - name: header_page
+    type: cursor
+    request:
+      cursor: {type: string, x-stainless-pagination-property: {purpose: next_cursor_param}}
+    response:
+      data: {type: array, items: {}, x-stainless-pagination-property: {purpose: items}}
+      meta:
+        type: object
+        properties:
+          next: {type: string, x-stainless-pagination-property: {purpose: next_cursor_field, from_header: X-Next-Cursor}}
+custom_casings:
+  person:
+    singular: {snake: person}
+    plural: {snake: people}
+resources:
+  books:
+    models:
+      book: Book
+      edition: Edition
+      internal: Internal
+      python_only: PythonOnly
+    methods:
+      create: post /books
+      shelve: post /books/{id}/shelve
+  tools:
+    custom: true
+    methods:
+      list: get /tools
+  nodes:
+    models:
+      node: Node
+      alpha: Alpha
+      beta: Beta
+      room: Room
+      server_event: ServerEvent
+    methods:
+      retrieve: get /nodes/{id}
+      note: post /notes
+      upload: post /uploads
+      pages:
+        endpoint: get /pages
+        paginated: true
+      connect:
+        type: websocket
+        path: /feed
+        client_event_schema_uri: "#/components/schemas/ClientEvent"
+        server_event_schema_uri: ServerEvent
+        query_params_schema_uri: FeedParams

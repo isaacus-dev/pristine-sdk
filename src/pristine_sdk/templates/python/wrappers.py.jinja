@@ -1,0 +1,22 @@
+{{ header }}
+from typing import Generic, TypeVar
+
+{% if aliased %}
+from pydantic import Field as FieldInfo
+
+{% endif %}
+from ._models import GenericModel
+
+__all__ = [{% for _, _, cls in wrappers %}"{{ cls }}"{{ ", " if not loop.last }}{% endfor %}]
+
+_T = TypeVar("_T")
+{% for field, name, cls in wrappers %}
+
+
+class {{ cls }}(GenericModel, Generic[_T]):
+    {{ name }}: _T{{ " = FieldInfo(alias=" ~ (field | py) ~ ")" if name != field else "" }}
+
+    @staticmethod
+    def _unwrapper(obj: "{{ cls }}[_T]") -> _T:
+        return obj.{{ name }}
+{% endfor %}

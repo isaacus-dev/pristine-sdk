@@ -1,0 +1,202 @@
+{{ header }}
+from typing import Any, List, Type, Generic, Mapping, TypeVar, Optional, cast
+from typing_extensions import override
+
+from httpx import Response
+{% if pages | selectattr("aliased") | list %}
+from pydantic import Field as FieldInfo
+{% endif %}
+{% for line in aliases %}
+{{ line }}
+{% endfor %}
+
+from ._utils import is_mapping
+from ._models import BaseModel{{ ", GenericModel" if pages | selectattr("generic") | list }}
+from ._base_client import BasePage, PageInfo, BaseSyncPage, BaseAsyncPage
+
+__all__ = [{% for page in pages %}{% for model, generic, inner in page.models %}"{{ model }}", {% endfor %}"Sync{{ page.cls }}", "Async{{ page.cls }}"{{ ", " if not loop.last }}{% endfor %}]
+{% if pages | selectattr("build") | list %}
+
+_BaseModelT = TypeVar("_BaseModelT", bound=BaseModel)
+{% endif %}
+
+_T = TypeVar("_T")
+{% if pages | selectattr("link") | list %}
+
+
+def _next_link(response: Response) -> Optional[str]:
+    link = response.links.get("next")
+    if link is not None:
+        return link.get("url")
+
+    value = response.headers.get("Link")
+    return value if value and not value.startswith("<") else None
+{% endif %}
+{% if pages | selectattr("parses_int") | list %}
+
+
+def _header_int(value: Optional[str]) -> Optional[int]:
+    try:
+        return int(value) if value is not None else None
+
+    except ValueError:
+        return None
+{% endif %}
+{% if pages | selectattr("parses_bool") | list %}
+
+
+def _header_bool(value: Optional[str]) -> Optional[bool]:
+    flag = (value or "").strip().lower()
+    return True if flag == "true" else False if flag == "false" else None
+{% endif %}
+{% for page in pages %}
+{% for model, generic, fields in page.models %}
+{# Pydantic 1 makes a class of a model parameterized by a type only where the model is a `GenericModel`. #}
+
+
+class {{ model }}({{ "GenericModel, Generic[_T]" if generic else "BaseModel" }}):
+{% for line in fields %}
+    {{ line }}
+{% else %}
+    pass
+{% endfor %}
+{% endfor %}
+{% for prefix in ["Sync", "Async"] %}
+
+
+class {{ prefix }}{{ page.cls }}(Base{{ prefix }}Page[_T], BasePage[_T], Generic[_T]):
+{% for line in page.fields %}
+    {{ line }}
+{% endfor %}
+{% for name, kind in page.nested_headers %}
+    {{ name }}: Optional[{{ kind }}] = None
+{% endfor %}
+
+    @override
+    def _get_page_items(self) -> List[_T]:
+{{ page.reads["items"] }}
+        if not items:
+            return []
+        return items
+{% if page.has_next or page.continue_on_empty %}
+
+    @override
+    def has_next_page(self) -> bool:
+{% if page.has_next %}
+{{ page.reads.has_next }}
+        if has_next is False:
+            return False
+
+{% endif %}
+{% if page.continue_on_empty %}
+        return self.next_page_info() is not None
+{% else %}
+        return super().has_next_page()
+{% endif %}
+{% endif %}
+
+    @override
+    def next_page_info(self) -> Optional[PageInfo]:
+{% if page.kind == "cursor" %}
+{% if page.request.previous_cursor_param and "previous_cursor" in page.reads %}
+        # A list that began with the cursor of the previous page goes on backwards.
+        if {{ page.sent }}.get({{ page.request.previous_cursor_param | py }}) is not None:
+{{ page.reads.previous_cursor | indent(4, first=true) }}
+            if not previous_cursor:
+                return None
+
+            return PageInfo({{ page.location_arg }}={{ "{" ~ (page.request.previous_cursor_param | py) }}: previous_cursor})
+
+{% endif %}
+{{ page.reads.get("next_cursor", "        next_cursor = None") }}
+        if not next_cursor:
+            return None
+
+        return PageInfo({{ page.location_arg }}={{ "{" ~ (page.request.next_cursor_param | py) }}: next_cursor})
+{% elif page.kind == "cursor_id" %}
+{{ page.reads["items"] }}
+        if not items:
+            return None
+
+{% if page.request.previous_cursor_id_param %}
+        # A list that began before an item goes on backwards, before the first item of each page.
+        backwards = {{ page.sent }}.get({{ page.request.previous_cursor_id_param | py }}) is not None
+        item = cast(Any, items[0] if backwards else items[-1])
+{% else %}
+        item = cast(Any, items[-1])
+{% endif %}
+{{ page.reads.item_id }}
+        if item_id is None:
+            return None
+
+{% if page.request.previous_cursor_id_param %}
+        if backwards:
+            return PageInfo({{ page.location_arg }}={{ "{" ~ (page.request.previous_cursor_id_param | py) }}: item_id})
+
+{% endif %}
+        return PageInfo({{ page.location_arg }}={{ "{" ~ (page.request.next_cursor_id_param | py) }}: item_id})
+{% elif page.kind == "offset" %}
+{{ page.reads.offset }}
+        if offset is None:
+            offset = 0
+
+{% if "next_offset" in page.reads %}
+
+        # The response says where the next page starts, or the next page starts after this page's items.
+{{ page.reads.next_offset }}
+        if next_offset is None:
+            next_offset = offset + len(self._get_page_items())
+{% else %}
+
+        next_offset = offset + len(self._get_page_items())
+{% endif %}
+{% if page.total %}
+
+{{ page.reads.total }}
+        if total is not None and next_offset >= total:
+            return None
+{% endif %}
+
+        # A next page that starts where this page started would be this page again.
+        if next_offset == offset:
+            return None
+
+        return PageInfo({{ page.location_arg }}={{ "{" ~ (page.request.offset_count_param | py) }}: next_offset})
+{% elif page.kind == "page_number" %}
+{{ page.reads.current_page }}
+        if current_page is None:
+            current_page = 1
+{% if page.total_pages %}
+
+{{ page.reads.last_page }}
+        if last_page is not None and current_page >= last_page:
+            return None
+{% endif %}
+
+        return PageInfo({{ page.location_arg }}={{ "{" ~ (page.request.page_number_param | py) }}: current_page + 1})
+{% elif page.kind == "cursor_url" %}
+{{ page.reads.get("url", "        url = None") }}
+        if not url:
+            return None
+
+        # The URL of the next page is resolved against the URL of this page, as a URL in a response is.
+        return PageInfo(url=self._client._prepare_url(self._options.url).join(url))
+{% else %}
+        return None
+{% endif %}
+{% if page.build %}
+
+    @classmethod
+    def build(cls: Type[_BaseModelT], *, response: Response, data: object) -> _BaseModelT:  # noqa: ARG003
+        return cls.construct(
+            None,
+            **{
+                **(cast(Mapping[str, Any], data) if is_mapping(data) else {{ "{" ~ (page["items"][-1] | py) }}: data}),
+{% for name, reader in page.header_fields %}
+                {{ name | py }}: {{ reader }},
+{% endfor %}
+            },
+        )
+{% endif %}
+{% endfor %}
+{% endfor %}

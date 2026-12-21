@@ -1,0 +1,53 @@
+# Migration guide
+
+This guide covers moving from {{ package }} v{{ previous }} to v{{ migrated }}. Version {{ migrated }} is a breaking release.
+
+## Runtime requirements
+
+Version {{ migrated }} sends requests with the runtime's built-in `fetch`, and has no runtime dependencies. It supports these runtimes:
+
+- Node.js 20 LTS or later.
+- Deno v1.28.0 or later.
+- Bun 1.0 or later.
+- Cloudflare Workers and the Vercel Edge Runtime.
+- Up-to-date web browsers.
+
+TypeScript 4.9 or later is required.
+
+## Steps
+
+1. Check that your runtime is one of those above. On an older version of Node.js, upgrade Node.js before upgrading the library.
+
+2. Upgrade the package:
+
+   ```sh
+   npm install {{ package }}@{{ migrated }}
+   ```
+
+3. Remove any `fetch` polyfill you installed for this library, unless other code needs it. To use a `fetch` function other than the global one, pass it to the client:
+
+   ```ts
+   import {{ client }} from '{{ package }}';
+   import fetch from 'my-fetch';
+
+   const client = new {{ client }}({ fetch });
+   ```
+
+4. Move HTTP agent settings, such as proxies and keep-alive, into `fetchOptions`, which the client passes to every call of `fetch`. In Node.js, a proxy is an `undici` dispatcher:
+
+   ```ts
+   import {{ client }} from '{{ package }}';
+   import * as undici from 'undici';
+
+   const client = new {{ client }}({
+     fetchOptions: {
+       dispatcher: new undici.ProxyAgent('http://localhost:8888'),
+     },
+   });
+   ```
+
+5. Read headers from responses with the standard `Headers` methods, such as `response.headers.get('x-request-id')`, since responses are the runtime's own `Response` objects.
+
+6. Import from the package's root or from its `resources` files, such as `{{ package }}/resources/{{ example_module }}`. Files under `src/internal` are not part of the public interface and may change in any release.
+
+7. Run your type checker and your tests. The types follow the API's OpenAPI spec, so a compile error points to a call that needs changing.

@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+
+set -e
+
+cd "$(dirname "$0")/.."
+
+if [ "$1" = "--fix" ]; then
+  echo "==> Running lints with --fix"
+@% if use_uv %@  uv run ruff check --fix .
+@% else %@  rye run fix:ruff
+@% endif %@else
+  echo "==> Running lints"
+@% if use_uv %@  uv run ruff check .
+  uv run pyright
+  uv run mypy .
+@% else %@  rye run lint
+@% endif %@fi
+
+echo "==> Making sure it imports"
+@{ run }@python -c 'import @{ package }@'

@@ -1,0 +1,11 @@
+{
+  "scripts/bootstrap": "100755",
+  "scripts/build": "100755",
+  "scripts/build-all": "100755",
+  "scripts/fast-format": "100755",
+  "scripts/format": "100755",
+  "scripts/lint": "100755",
+  "scripts/test": "100755",
+  "scripts/utils/check-is-in-git-install.sh": "100755",
+  "scripts/utils/git-swap.sh": "100755"
+}

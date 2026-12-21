@@ -1,0 +1,47 @@
+# File generated from our OpenAPI spec by Pristine SDK. See CONTRIBUTING.md for details.
+
+from __future__ import annotations
+
+import time
+from typing import TYPE_CHECKING
+
+import anyio
+
+if TYPE_CHECKING:
+    from ._client import @{ client }@, Async@{ client }@
+
+
+class SyncAPIResource:
+    _client: @{ client }@
+
+    def __init__(self, client: @{ client }@) -> None:
+        self._client = client
+        self._get = client.get
+        self._post = client.post
+        self._patch = client.patch
+        self._put = client.put
+        self._delete = client.delete
+@% for verb in extra_methods %@        self._@{ verb }@ = client.@{ verb }@
+@% endfor %@@% if sends %@        self._send = client._send
+@% endif %@        self._get_api_list = client.get_api_list
+
+    def _sleep(self, seconds: float) -> None:
+        time.sleep(seconds)
+
+
+class AsyncAPIResource:
+    _client: Async@{ client }@
+
+    def __init__(self, client: Async@{ client }@) -> None:
+        self._client = client
+        self._get = client.get
+        self._post = client.post
+        self._patch = client.patch
+        self._put = client.put
+        self._delete = client.delete
+@% for verb in extra_methods %@        self._@{ verb }@ = client.@{ verb }@
+@% endfor %@@% if sends %@        self._send = client._send
+@% endif %@        self._get_api_list = client.get_api_list
+
+    async def _sleep(self, seconds: float) -> None:
+        await anyio.sleep(seconds)

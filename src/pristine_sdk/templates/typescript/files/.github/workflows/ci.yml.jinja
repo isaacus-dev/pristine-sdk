@@ -1,0 +1,107 @@
+name: CI
+on:
+  push:
+    branches:
+      - '**'
+      - '!generated'
+  pull_request:
+
+jobs:
+  lint:
+    timeout-minutes: 10
+    name: lint
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.fork
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+@% if pnpm %@
+      - name: Install pnpm
+        run: npm install -g pnpm@10.34.9
+@% endif %@
+      - name: Bootstrap
+        run: ./scripts/bootstrap
+
+      - name: Check types
+        run: ./scripts/lint
+
+  build:
+    timeout-minutes: 5
+    name: build
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.fork
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+@% if pnpm %@
+      - name: Install pnpm
+        run: npm install -g pnpm@10.34.9
+@% endif %@
+      - name: Bootstrap
+        run: ./scripts/bootstrap
+
+      - name: Check build
+        run: ./scripts/build
+
+  test:
+    timeout-minutes: 10
+    name: test
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.fork
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+@% if pnpm %@
+      - name: Install pnpm
+        run: npm install -g pnpm@10.34.9
+@% endif %@
+      - name: Bootstrap
+        run: ./scripts/bootstrap
+
+      - name: Build
+        run: ./scripts/build
+
+      - name: Run tests
+        run: ./scripts/test
+@% if release.breaking %@
+  breaking-changes:
+    timeout-minutes: 10
+    name: detect breaking changes
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.fork
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+@% if pnpm %@
+      - name: Install pnpm
+        run: npm install -g pnpm@10.34.9
+@% endif %@
+      - name: Bootstrap
+        run: ./scripts/bootstrap
+
+      # The API tests on the release branch call every method as that branch does, so they fail to type-check against a change that breaks it.
+      - name: Check the released API tests against this version
+        run: |
+          git checkout @{ ("origin/" ~ release.branch) | sh }@ -- tests/api-resources
+          ./node_modules/.bin/tsc --noEmit -p tsconfig.json
+@% endif %@

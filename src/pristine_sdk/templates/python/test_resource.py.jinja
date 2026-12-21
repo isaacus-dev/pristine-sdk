@@ -1,0 +1,171 @@
+{{ header }}
+from __future__ import annotations
+
+import os
+from typing import Any, cast
+
+import httpx
+import pytest
+from respx import MockRouter
+
+from {{ package }} import {{ client }}, Async{{ client }}
+from tests.utils import assert_matches_type
+{# An import longer than 88 characters, the length of a line in the tests, is spread over lines, which the formatter keeps by the trailing comma. #}
+{% for module, names in imports %}
+{% set line = "from " ~ module ~ " import " ~ names | join(", ") %}
+{% if line | length > 88 %}
+from {{ module }} import (
+{% for name in names %}
+    {{ name }},
+{% endfor %}
+)
+{% else %}
+{{ line }}
+{% endif %}
+{% endfor %}
+from {{ package }}._response import BinaryAPIResponse, AsyncBinaryAPIResponse, StreamedBinaryAPIResponse, AsyncStreamedBinaryAPIResponse
+{% if methods | selectattr("deprecated") | list %}
+
+# pyright: reportDeprecated=false
+{% endif %}
+
+base_url = os.environ.get("TEST_API_BASE_URL", "http://127.0.0.1:4010")
+{% for prefix, define, fixture, kind, wait, context in [("", "def", "client", client, "", "with"), ("Async", "async def", "async_client", "Async" ~ client, "await ", "async with")] %}
+
+
+class Test{{ prefix }}{{ cls }}:
+{% if prefix %}
+    parametrize = pytest.mark.parametrize(
+        "async_client", [False, True, {"http_client": "aiohttp"}], indirect=True, ids=["loose", "strict", "aiohttp"]
+    )
+{% else %}
+    parametrize = pytest.mark.parametrize("client", [False, True], indirect=True, ids=["loose", "strict"])
+{% endif %}
+{% for m in methods %}
+{% set call = fixture ~ ("." ~ access if access else "") %}
+{% set skip = '    @pytest.mark.skip(reason="' ~ (m.skip or "Mock server tests are disabled") ~ '")\n' if m.skip or disabled else "" %}
+{# A call of a deprecated method is made inside `pytest.warns`, which checks that it warns, and one level further in. #}
+{% set w = "    " if m.deprecated else "" %}
+{% set warns = "        with pytest.warns(DeprecationWarning):\n" if m.deprecated else "" %}
+{# A stream is kept as `<name>_stream` where the method returns it, and as `stream` where a raw response parses it. #}
+{% set called = variable ~ "_stream" if m.response_kind == "stream" else variable %}
+{% set parsed = "stream" if m.response_kind == "stream" else variable %}
+{% if m.response_kind == "binary" %}
+
+{{ skip }}    @parametrize
+    @pytest.mark.respx(base_url=base_url)
+    {{ define }} test_method_{{ m.name }}{{ m.suffix }}(self, {{ fixture }}: {{ kind }}, respx_mock: MockRouter) -> None:
+        respx_mock.{{ m.verb }}({{ m.mock_route | py }}).mock(return_value=httpx.Response(200, json={"foo": "bar"}))
+{{ warns }}        {{ w }}{{ variable }} = {{ wait }}{{ call }}.{{ m.name }}(
+{% for line in m.required %}
+            {{ w }}{{ line }}
+{% endfor %}
+        {{ w }})
+{% if w %}
+
+{% endif %}
+        assert {{ variable }}.is_closed
+        assert {{ wait }}{{ variable }}.json() == {"foo": "bar"}
+        assert cast(Any, {{ variable }}.is_closed) is True
+        assert isinstance({{ variable }}, {{ prefix }}BinaryAPIResponse)
+{% else %}
+
+{{ skip }}    @parametrize
+    {{ define }} test_method_{{ m.test_name }}{{ m.suffix }}(self, {{ fixture }}: {{ kind }}) -> None:
+{{ warns }}        {{ w }}{{ called }} = {{ wait }}{{ call }}.{{ m.name }}(
+{% for line in m.required %}
+            {{ w }}{{ line }}
+{% endfor %}
+        {{ w }})
+{% if w %}
+
+{% endif %}
+{% if m.response_kind == "none" %}
+        assert {{ called }} is None
+{% elif m.response_kind == "stream" %}
+        {{ wait }}{{ called }}.response.{{ "aclose" if prefix else "close" }}()
+{% else %}
+        assert_matches_type({{ ("Async" if prefix else "Sync") ~ m.page ~ "[" ~ m.response ~ "]" if m.page else m.response }}, {{ called }}, path=["response"])
+{% endif %}
+{% if m.optional %}
+
+{{ '    @pytest.mark.skip(reason="' ~ (m.skip_all or "Mock server tests are disabled") ~ '")\n' if m.skip_all or disabled else "" }}    @parametrize
+    {{ define }} test_method_{{ m.test_name }}_with_all_params{{ m.suffix }}(self, {{ fixture }}: {{ kind }}) -> None:
+{{ warns }}        {{ w }}{{ called }} = {{ wait }}{{ call }}.{{ m.name }}(
+{% for line in m.everything %}
+            {{ w }}{{ line }}
+{% endfor %}
+        {{ w }})
+{% if w %}
+
+{% endif %}
+{% if m.response_kind == "none" %}
+        assert {{ called }} is None
+{% elif m.response_kind == "stream" %}
+        {{ wait }}{{ called }}.response.{{ "aclose" if prefix else "close" }}()
+{% else %}
+        assert_matches_type({{ ("Async" if prefix else "Sync") ~ m.page ~ "[" ~ m.response ~ "]" if m.page else m.response }}, {{ called }}, path=["response"])
+{% endif %}
+{% endif %}
+
+{{ skip }}    @parametrize
+    {{ define }} test_raw_response_{{ m.test_name }}{{ m.suffix }}(self, {{ fixture }}: {{ kind }}) -> None:
+{{ warns }}        {{ w }}response = {{ wait }}{{ call }}.with_raw_response.{{ m.name }}(
+{% for line in m.required %}
+            {{ w }}{{ line }}
+{% endfor %}
+        {{ w }})
+
+{% if m.response_kind != "stream" %}
+        assert response.is_closed is True
+{% endif %}
+        assert response.http_request.headers.get("X-{{ client }}-Lang") {{ "is None" if omit_headers else '== "python"' }}
+        {{ parsed }} = {{ wait }}response.parse()
+{% if m.response_kind == "none" %}
+        assert {{ parsed }} is None
+{% elif m.response_kind == "stream" %}
+        {{ wait }}{{ parsed }}.close()
+{% else %}
+        assert_matches_type({{ ("Async" if prefix else "Sync") ~ m.page ~ "[" ~ m.response ~ "]" if m.page else m.response }}, {{ parsed }}, path=["response"])
+{% endif %}
+
+{{ skip }}    @parametrize
+    {{ define }} test_streaming_response_{{ m.test_name }}{{ m.suffix }}(self, {{ fixture }}: {{ kind }}) -> None:
+{{ warns }}        {{ w }}{{ context }} {{ call }}.with_streaming_response.{{ m.name }}(
+{% for line in m.required %}
+            {{ w }}{{ line }}
+{% endfor %}
+        {{ w }}) as response:
+            {{ w }}assert not response.is_closed
+            {{ w }}assert response.http_request.headers.get("X-{{ client }}-Lang") {{ "is None" if omit_headers else '== "python"' }}
+
+            {{ w }}{{ parsed }} = {{ wait }}response.parse()
+{% if m.response_kind == "none" %}
+            {{ w }}assert {{ parsed }} is None
+{% elif m.response_kind == "stream" %}
+            {{ w }}{{ wait }}{{ parsed }}.close()
+{% else %}
+            {{ w }}assert_matches_type({{ ("Async" if prefix else "Sync") ~ m.page ~ "[" ~ m.response ~ "]" if m.page else m.response }}, {{ parsed }}, path=["response"])
+{% endif %}
+
+        assert cast(Any, response.is_closed) is True
+{% endif %}
+{% for arg in m.path_args %}
+{% if loop.first %}
+
+{# A test of an empty path parameter raises before any request, so no reason about the mock server skips it. #}
+{{ '    @pytest.mark.skip(reason="Mock server tests are disabled")\n' if disabled else "" }}    @parametrize
+    {{ define }} test_path_params_{{ m.name }}{{ m.suffix }}(self, {{ fixture }}: {{ kind }}) -> None:
+{{ warns }}{% endif %}
+{% if not loop.first %}
+
+{% endif %}
+        {{ w }}with pytest.raises(ValueError, match=r"Expected a non-empty value for `{{ arg }}` but received ''"):
+            {{ w }}{{ wait }}{{ call }}.with_raw_response.{{ m.name }}(
+{% for name, line in m.path_calls[arg] %}
+                {{ w }}{{ line }}
+{% endfor %}
+            {{ w }})
+{% endfor %}
+{% endfor %}
+{% endfor %}

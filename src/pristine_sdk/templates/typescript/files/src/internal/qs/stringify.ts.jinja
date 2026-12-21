@@ -1,0 +1,250 @@
+// File generated from our OpenAPI spec by Pristine SDK. See CONTRIBUTING.md for details.
+
+import { default_format, formatters, type Format } from './formats';
+import type { StringifyOptions } from './types';
+import { encode, is_buffer, maybe_map } from './utils';
+
+type Encoder = NonNullable<StringifyOptions['encoder']>;
+type Prefixer = 'comma' | ((prefix: string, key: string) => string);
+
+/** How each array format names an item: from the array's prefix and the item's index. */
+const prefixers: Record<NonNullable<StringifyOptions['arrayFormat']>, Prefixer> = {
+  brackets: (prefix) => prefix + '[]',
+  comma: 'comma',
+  indices: (prefix, key) => prefix + '[' + key + ']',
+  repeat: (prefix) => prefix,
+};
+
+type Settings = {
+  prefixer: Prefixer;
+  commaRoundTrip: boolean;
+  allowEmptyArrays: boolean;
+  strictNullHandling: boolean;
+  skipNulls: boolean;
+  encodeDotInKeys: boolean;
+  encoder: Encoder | null;
+  filter: StringifyOptions['filter'];
+  sort: StringifyOptions['sort'];
+  allowDots: boolean;
+  serializeDate: (date: Date) => string;
+  format: Format;
+  formatter: (text: PropertyKey) => string;
+  encodeValuesOnly: boolean;
+  charset: 'utf-8' | 'iso-8859-1';
+};
+
+const isPrimitive = (value: unknown) =>
+  typeof value === 'string' ||
+  typeof value === 'number' ||
+  typeof value === 'boolean' ||
+  typeof value === 'symbol' ||
+  typeof value === 'bigint';
+
+/**
+ * Writes a value as query pairs, named from `prefix`. `ancestors` holds the objects being written around it, so that an object that contains itself is refused rather than written forever.
+ */
+function pairs(value: any, prefix: string, settings: Settings, ancestors: Set<object>): string | string[] {
+  const { prefixer, encoder, filter, formatter, charset, format, encodeValuesOnly } = settings;
+  let object = value;
+
+  if (object !== null && typeof object === 'object') {
+    if (ancestors.has(object)) {
+      throw new RangeError('Cyclic object value');
+    }
+  }
+
+  if (typeof filter === 'function') {
+    object = filter(prefix, object);
+  } else if (object instanceof Date) {
+    object = settings.serializeDate(object);
+  } else if (prefixer === 'comma' && Array.isArray(object)) {
+    object = maybe_map(object, (item: any) => (item instanceof Date ? settings.serializeDate(item) : item));
+  }
+
+  if (object === null) {
+    if (settings.strictNullHandling) {
+      return encoder && !encodeValuesOnly ? encoder(prefix, encode, charset, 'key', format) : prefix;
+    }
+
+    object = '';
+  }
+
+  if (isPrimitive(object) || is_buffer(object)) {
+    if (encoder) {
+      const key = encodeValuesOnly ? prefix : encoder(prefix, encode, charset, 'key', format);
+      return [formatter(key) + '=' + formatter(encoder(object, encode, charset, 'value', format))];
+    }
+
+    return [formatter(prefix) + '=' + formatter(String(object))];
+  }
+
+  if (typeof object === 'undefined') {
+    return [];
+  }
+
+  // A comma-separated array is one pair of the items joined, already encoded where only values are encoded.
+  let keys: Array<PropertyKey | { value: unknown }>;
+
+  if (prefixer === 'comma' && Array.isArray(object)) {
+    if (encodeValuesOnly && encoder) {
+      object = maybe_map(object, (item: any) => encoder(item, encode, charset, 'value', format));
+    }
+
+    keys = [{ value: object.length > 0 ? object.join(',') || null : undefined }];
+  } else if (Array.isArray(filter)) {
+    keys = filter;
+  } else {
+    const names = Object.keys(object);
+
+    if (settings.sort) {
+      names.sort(settings.sort);
+    }
+
+    keys = names;
+  }
+
+  const encodedPrefix = settings.encodeDotInKeys ? prefix.replace(/\./g, '%2E') : prefix;
+  const arrayPrefix =
+    settings.commaRoundTrip && Array.isArray(object) && object.length === 1 ? encodedPrefix + '[]' : encodedPrefix;
+
+  if (settings.allowEmptyArrays && Array.isArray(object) && object.length === 0) {
+    return arrayPrefix + '[]';
+  }
+
+  const written: string[] = [];
+  ancestors.add(value);
+
+  for (const key of keys) {
+    const item = typeof key === 'object' && key !== null && 'value' in key ? key.value : object[key as PropertyKey];
+
+    if (typeof key === 'object' && key !== null && typeof key.value === 'undefined') {
+      continue;
+    }
+
+    if (settings.skipNulls && item === null) {
+      continue;
+    }
+
+    const name = typeof key === 'object' ? '' : String(key);
+    const encodedName = settings.allowDots && settings.encodeDotInKeys ? name.replace(/\./g, '%2E') : name;
+    const itemPrefix =
+      Array.isArray(object) ?
+        typeof prefixer === 'function' ?
+          prefixer(arrayPrefix, encodedName)
+        : arrayPrefix
+      : arrayPrefix + (settings.allowDots ? '.' + encodedName : '[' + encodedName + ']');
+
+    // The items of a comma-separated array whose values alone are encoded are encoded already.
+    const itemEncoder = prefixer === 'comma' && encodeValuesOnly && Array.isArray(object) ? null : encoder;
+    const found = pairs(item, itemPrefix, { ...settings, encoder: itemEncoder }, ancestors);
+    written.push(...(Array.isArray(found) ? found : [found]));
+  }
+
+  ancestors.delete(value);
+  return written;
+}
+
+/**
+ * Writes an object as a query string, with the options of the `qs` library.
+ */
+export function stringify(object: any, options: StringifyOptions = {}): string {
+  if (
+    options.encoder !== null &&
+    typeof options.encoder !== 'undefined' &&
+    typeof options.encoder !== 'function'
+  ) {
+    throw new TypeError('Encoder has to be a function.');
+  }
+
+  if (
+    typeof options.charset !== 'undefined' &&
+    options.charset !== 'utf-8' &&
+    options.charset !== 'iso-8859-1'
+  ) {
+    throw new TypeError('The charset option must be either utf-8, iso-8859-1, or undefined');
+  }
+
+  if (typeof options.allowEmptyArrays !== 'undefined' && typeof options.allowEmptyArrays !== 'boolean') {
+    throw new TypeError('`allowEmptyArrays` option can only be `true` or `false`, when provided');
+  }
+
+  if (typeof options.encodeDotInKeys !== 'undefined' && typeof options.encodeDotInKeys !== 'boolean') {
+    throw new TypeError('`encodeDotInKeys` option can only be `true` or `false`, when provided');
+  }
+
+  if (typeof options.format !== 'undefined' && !Object.prototype.hasOwnProperty.call(formatters, options.format as any)) {
+    throw new TypeError('Unknown format option provided.');
+  }
+
+  if ('commaRoundTrip' in options && typeof options.commaRoundTrip !== 'boolean') {
+    throw new TypeError('`commaRoundTrip` must be a boolean, or absent');
+  }
+
+  // The array format is the one given, or else indices unless `indices` is false.
+  const arrayFormat =
+    options.arrayFormat && options.arrayFormat in prefixers ? options.arrayFormat
+    : 'indices' in options ?
+      options.indices ?
+        'indices'
+      : 'repeat'
+    : 'indices';
+  const format = options.format ?? default_format;
+  const settings: Settings = {
+    prefixer: prefixers[arrayFormat],
+    commaRoundTrip: arrayFormat === 'comma' && !!options.commaRoundTrip,
+    allowEmptyArrays: !!options.allowEmptyArrays,
+    strictNullHandling: !!options.strictNullHandling,
+    skipNulls: !!options.skipNulls,
+    encodeDotInKeys: !!options.encodeDotInKeys,
+    encoder: options.encode === false ? null : options.encoder ?? encode,
+    filter: options.filter,
+    sort: options.sort,
+    allowDots: options.allowDots ?? !!options.encodeDotInKeys,
+    serializeDate: options.serializeDate ?? ((date) => Date.prototype.toISOString.call(date)),
+    format,
+    formatter: formatters[format],
+    encodeValuesOnly: !!options.encodeValuesOnly,
+    charset: options.charset ?? 'utf-8',
+  };
+
+  let value = object;
+  let keys: PropertyKey[] | undefined;
+
+  if (typeof settings.filter === 'function') {
+    value = settings.filter('', value);
+  } else if (Array.isArray(settings.filter)) {
+    keys = settings.filter;
+  }
+
+  if (typeof value !== 'object' || value === null) {
+    return '';
+  }
+
+  keys ??= Object.keys(value);
+
+  if (settings.sort) {
+    keys.sort(settings.sort);
+  }
+
+  const written: string[] = [];
+  const ancestors = new Set<object>();
+
+  for (const key of keys) {
+    if (settings.skipNulls && value[key] === null) {
+      continue;
+    }
+
+    const found = pairs(value[key], String(key), settings, ancestors);
+    written.push(...(Array.isArray(found) ? found : [found]));
+  }
+
+  const joined = written.join(options.delimiter ?? '&');
+  let prefix = options.addQueryPrefix ? '?' : '';
+
+  // The sentinel says the query's character set, written as a check mark, as browsers send one.
+  if (options.charsetSentinel) {
+    prefix += settings.charset === 'iso-8859-1' ? 'utf8=%26%2310003%3B&' : 'utf8=%E2%9C%93&';
+  }
+
+  return joined.length > 0 ? prefix + joined : '';
+}

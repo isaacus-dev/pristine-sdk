@@ -1,0 +1,156 @@
+// File generated from our OpenAPI spec by Pristine SDK. See CONTRIBUTING.md for details.
+
+import { RFC1738, type Format } from './formats';
+
+const has = (value: object, key: PropertyKey) => Object.prototype.hasOwnProperty.call(value, key);
+
+/** The percent-encoded form of each byte, such as `%2F`. */
+const hexTable = Array.from({ length: 256 }, (_, byte) => '%' + byte.toString(16).toUpperCase().padStart(2, '0'));
+
+/**
+ * Percent-encodes text as UTF-8, keeping the characters RFC 3986 leaves unreserved, and `(` and `)` in `RFC1738`. In `iso-8859-1`, a character outside it is written as an HTML numeric reference, as browsers send it.
+ */
+export function encode(
+  value: any,
+  _defaultEncoder?: unknown,
+  charset?: string,
+  _kind?: 'key' | 'value',
+  format?: Format,
+): string {
+  if (typeof value === 'string' && value.length === 0) {
+    return value;
+  }
+
+  const text = typeof value === 'symbol' ? Symbol.prototype.toString.call(value) : String(value);
+
+  if (charset === 'iso-8859-1') {
+    return escape(text).replace(/%u[0-9a-f]{4}/gi, (unit) => '%26%23' + parseInt(unit.slice(2), 16) + '%3B');
+  }
+
+  let out = '';
+
+  for (let index = 0; index < text.length; index++) {
+    let code = text.charCodeAt(index);
+
+    if (
+      code === 0x2d || // -
+      code === 0x2e || // .
+      code === 0x5f || // _
+      code === 0x7e || // ~
+      (code >= 0x30 && code <= 0x39) ||
+      (code >= 0x41 && code <= 0x5a) ||
+      (code >= 0x61 && code <= 0x7a) ||
+      (format === RFC1738 && (code === 0x28 || code === 0x29))
+    ) {
+      out += text.charAt(index);
+    } else if (code < 0x80) {
+      out += hexTable[code];
+    } else if (code < 0x800) {
+      out += hexTable[0xc0 | (code >> 6)]! + hexTable[0x80 | (code & 0x3f)];
+    } else if (code < 0xd800 || code >= 0xe000) {
+      out += hexTable[0xe0 | (code >> 12)]! + hexTable[0x80 | ((code >> 6) & 0x3f)] + hexTable[0x80 | (code & 0x3f)];
+    } else {
+      // A surrogate pair is one code point of four bytes.
+      index += 1;
+      code = 0x10000 + (((code & 0x3ff) << 10) | (text.charCodeAt(index) & 0x3ff));
+      out +=
+        hexTable[0xf0 | (code >> 18)]! +
+        hexTable[0x80 | ((code >> 12) & 0x3f)] +
+        hexTable[0x80 | ((code >> 6) & 0x3f)] +
+        hexTable[0x80 | (code & 0x3f)];
+    }
+  }
+
+  return out;
+}
+
+/** Whether a value is a Node `Buffer`, or another value whose constructor says it is a buffer. */
+export function is_buffer(value: any): boolean {
+  if (!value || typeof value !== 'object') {
+    return false;
+  }
+
+  return !!value.constructor?.isBuffer?.(value);
+}
+
+/** Returns two values as one array, each spread where it is an array. */
+export function combine(a: any, b: any): any[] {
+  return ([] as any[]).concat(a, b);
+}
+
+/** Copies each property of `source` onto `target`, and returns `target`. */
+export function assign_single_source(target: any, source: any): any {
+  for (const key of Object.keys(source)) {
+    target[key] = source[key];
+  }
+
+  return target;
+}
+
+/** Applies a function to a value, or to each item where the value is an array. */
+export function maybe_map<T>(value: T | T[], fn: (item: T) => T): T | T[] {
+  return Array.isArray(value) ? value.map((item) => fn(item)) : fn(value);
+}
+
+/**
+ * Merges `source` into `target`, as a query read twice would: values of a key given twice become an array, objects merge by key, and an array merged with an object becomes an object keyed by index.
+ */
+export function merge(target: any, source: any, options?: { plainObjects?: boolean; allowPrototypes?: boolean }): any {
+  if (!source) {
+    return target;
+  }
+
+  if (typeof source !== 'object' && typeof source !== 'function') {
+    if (Array.isArray(target)) {
+      target.push(source);
+    } else if (target && typeof target === 'object') {
+      if (options?.plainObjects || options?.allowPrototypes || !has(Object.prototype, source)) {
+        target[source] = true;
+      }
+    } else {
+      return [target, source];
+    }
+
+    return target;
+  }
+
+  if (!target || typeof target !== 'object') {
+    return [target].concat(source);
+  }
+
+  if (Array.isArray(target) && Array.isArray(source)) {
+    source.forEach((item, index) => {
+      if (has(target, index)) {
+        const existing = target[index];
+
+        if (existing && typeof existing === 'object' && item && typeof item === 'object') {
+          target[index] = merge(existing, item, options);
+        } else {
+          target.push(item);
+        }
+      } else {
+        target[index] = item;
+      }
+    });
+
+    return target;
+  }
+
+  // An array merged with an object becomes an object keyed by index.
+  let merged = target;
+
+  if (Array.isArray(target)) {
+    merged = options?.plainObjects ? Object.create(null) : {};
+    target.forEach((item, index) => {
+      if (typeof item !== 'undefined') {
+        merged[index] = item;
+      }
+    });
+  }
+
+  for (const key of Object.keys(source)) {
+    merged[key] = has(merged, key) ? merge(merged[key], source[key], options) : source[key];
+  }
+
+  return merged;
+}

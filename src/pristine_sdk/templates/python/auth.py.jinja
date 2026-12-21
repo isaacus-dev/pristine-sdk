@@ -1,0 +1,191 @@
+{{ header }}
+from __future__ import annotations
+
+import re
+import math
+import time
+import base64
+import threading
+from typing import Callable, Generator, AsyncGenerator, cast
+from urllib.parse import urlencode, quote_plus
+from typing_extensions import override
+
+import anyio
+import httpx
+
+from ._exceptions import {{ client }}Error
+
+__all__ = ["ClientCredentialsAuth"]
+
+
+class ClientCredentialsAuth(httpx.Auth):
+    """Fetches an access token with the OAuth client credentials grant, caches it until shortly before it expires, and sends it as a bearer token."""
+
+    def __init__(self, *, token_url: str, base_url: Callable[[], httpx.URL], client_id: str, client_secret: str) -> None:
+        self._token_url = token_url
+        self._base_url = base_url
+        self._client_id = client_id
+        self._client_secret = client_secret
+        self._token: str | None = None
+        self._expires_at = 0.0
+        # Requests that need a token fetch it one at a time, so that requests made together share the first one's token rather than each fetching its own.
+        self._sync_lock = threading.Lock()
+        self._async_lock = anyio.Lock()
+
+    # NOTE(design): Only the token response is read before the flow goes on, so that a streamed response to the request itself reaches the caller unread. A request sent with a cached token may be refused and sent again, so only then is its body read first.
+    @override
+    def sync_auth_flow(self, request: httpx.Request) -> Generator[httpx.Request, httpx.Response, None]:
+        cached = self._cached()
+
+        if cached is not None:
+            request.read()
+
+        flow = self._flow(request, cached=cached)
+        sent = next(flow)
+
+        while True:
+            answer: httpx.Response | str | None
+
+            # The flow yields `None` where it needs a token, which another request may have cached by the time the lock is held.
+            if sent is None:
+                with self._sync_lock:
+                    answer = self._cached()
+
+                    if answer is None:
+                        response = yield self._token_request(request)
+                        response.read()
+                        answer = self._read_token(response)
+
+            else:
+                answer = yield sent
+
+            try:
+                sent = flow.send(answer)
+            except StopIteration:
+                break
+
+    @override
+    async def async_auth_flow(self, request: httpx.Request) -> AsyncGenerator[httpx.Request, httpx.Response]:
+        cached = self._cached()
+
+        if cached is not None:
+            await request.aread()
+
+        flow = self._flow(request, cached=cached)
+        sent = next(flow)
+
+        while True:
+            answer: httpx.Response | str | None
+
+            # The flow yields `None` where it needs a token, which another request may have cached by the time the lock is held.
+            if sent is None:
+                async with self._async_lock:
+                    answer = self._cached()
+
+                    if answer is None:
+                        response = yield self._token_request(request)
+                        await response.aread()
+                        answer = self._read_token(response)
+
+            else:
+                answer = yield sent
+
+            try:
+                sent = flow.send(answer)
+            except StopIteration:
+                break
+
+    def _cached(self) -> str | None:
+        """Return the cached token while it has not expired, or `None`."""
+
+        token = self._token
+
+        return token if token is not None and time.monotonic() < self._expires_at else None
+
+    # NOTE(impl): Each flow keeps the token it sends, since other requests sharing the client may replace or forget the cached one meanwhile.
+    def _flow(self, request: httpx.Request, *, cached: str | None) -> Generator[httpx.Request | None, httpx.Response | str | None, None]:
+        """Send a request with a bearer token, yielding `None` where it needs one, to be sent a token or `None` where the token endpoint refused the request."""
+
+        token = cached
+
+        if token is None:
+            token = cast("str | None", (yield None))
+
+            if token is None:
+                return
+
+        request.headers["Authorization"] = f"Bearer {token}"
+        response = cast(httpx.Response, (yield request))
+
+        # A cached token the server no longer accepts is forgotten, unless another request has already replaced it, and the request is sent once more with a token cached or fetched since.
+        if response.status_code == 401 and cached is not None:
+            if self._token == cached:
+                self._token = None
+
+            token = cast("str | None", (yield None))
+
+            if token is None:
+                return
+
+            request.headers["Authorization"] = f"Bearer {token}"
+            yield request
+
+    def _token_request(self, request: httpx.Request) -> httpx.Request:
+        """Return the request for a token, with the timeout and user agent of the request it is made for."""
+
+        # The client's credentials are form-encoded before they are joined, as the OAuth 2.0 specification has it.
+        credentials = base64.b64encode(f"{quote_plus(self._client_id)}:{quote_plus(self._client_secret)}".encode()).decode("ascii")
+
+        # A relative token URL is resolved against the base URL, which ends in `/`, so one that starts with `/` is under the host alone.
+        return httpx.Request(
+            "POST",
+            self._base_url().join(self._token_url),
+            extensions={"timeout": request.extensions["timeout"]} if "timeout" in request.extensions else {},
+            headers={
+                **({"User-Agent": request.headers["User-Agent"]} if "User-Agent" in request.headers else {}),
+                "Authorization": f"Basic {credentials}",
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Accept": "application/json",
+            },
+            content=urlencode({"grant_type": "client_credentials"}),
+        )
+
+    def _read_token(self, response: httpx.Response) -> str | None:
+        """Cache the token of a token response and return it, or return `None` where the token endpoint refused the request."""
+
+        # A refused token request is the response the caller gets, so that it raises the SDK's own error for its status.
+        if not response.is_success:
+            return None
+
+        try:
+            parsed: object = response.json()
+        except ValueError:
+            parsed = None
+
+        body = cast("dict[str, object]", parsed) if isinstance(parsed, dict) else {}
+        token = body.get("access_token")
+        expires_in = body.get("expires_in")
+
+        if not isinstance(token, str) or not token:
+            raise {{ client }}Error(f"The token endpoint responded without an access token: {response.text[:100]}")
+
+        self._token = token
+        self._expires_at = float("inf")
+
+        # The token is fetched again a little before it expires, so that a request never carries a stale one. A lifetime that is not a finite number, or text of digits, is treated as none.
+        if isinstance(expires_in, (int, float)) and not isinstance(expires_in, bool):
+            try:
+                lifetime = float(expires_in)
+            except OverflowError:
+                lifetime = math.inf
+
+        elif isinstance(expires_in, str) and re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", expires_in):
+            lifetime = float(expires_in)
+
+        else:
+            lifetime = math.inf
+
+        if math.isfinite(lifetime):
+            self._expires_at = time.monotonic() + max(lifetime - 30, 0)
+
+        return token

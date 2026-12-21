@@ -1,0 +1,276 @@
+openapi: 3.1.0
+info:
+  title: Shelf
+  version: 1.0.0
+servers:
+  - url: https://api.shelf.example
+security:
+  - Bearer: []
+components:
+  securitySchemes:
+    Bearer:
+      type: http
+      scheme: bearer
+  schemas:
+    Book:
+      type: object
+      x-stainless-naming:
+        python:
+          type_name: Volume
+        typescript:
+          type_name: Tome
+      required: [id, edition, tier]
+      properties:
+        id:
+          type: string
+        edition:
+          $ref: "#/components/schemas/Edition"
+        tier:
+          type: string
+          enum: [basic, legacy, pro]
+          x-stainless-enum-deprecations: [false, "Use 'pro' instead.", false]
+        isbn:
+          type: string
+          deprecated: true
+          x-stainless-deprecation-message: Use `id` instead.
+        internal:
+          $ref: "#/components/schemas/Internal"
+        summary:
+          $ref: "#/components/schemas/PythonOnly"
+        tags:
+          type: array
+          items:
+            type: object
+            x-stainless-typescript-use-array-suffix: true
+            properties:
+              label:
+                type: string
+    Edition:
+      type: object
+      x-stainless-skip: [python]
+      properties:
+        year:
+          type: integer
+    Internal:
+      type: object
+      x-stainless-model-skip: true
+      properties:
+        note:
+          type: string
+    PythonOnly:
+      type: object
+      x-stainless-model-only: [python]
+      properties:
+        note:
+          type: string
+    Node:
+      type: object
+      description: 'A node of a tree, whose key matches `\d+` and whose kind is "leaf"'
+      required: [_id]
+      properties:
+        _id:
+          type: string
+        children:
+          type: array
+          items:
+            $ref: "#/components/schemas/Node"
+        alpha:
+          $ref: "#/components/schemas/Alpha"
+    Alpha:
+      type: object
+      properties:
+        beta:
+          $ref: "#/components/schemas/Beta"
+    Beta:
+      type: object
+      properties:
+        alpha:
+          $ref: "#/components/schemas/Alpha"
+    Room:
+      type: object
+      properties:
+        name:
+          type: string
+    ClientEvent:
+      type: object
+      required: [type]
+      properties:
+        type:
+          type: string
+          const: ping
+    ServerEvent:
+      type: object
+      required: [type]
+      properties:
+        type:
+          type: string
+          const: pong
+    FeedParams:
+      type: object
+      properties:
+        room:
+          $ref: "#/components/schemas/Room"
+        since:
+          type: string
+          format: date-time
+paths:
+  /books:
+    post:
+      operationId: createBook
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              x-stainless-param: BookMakeParams
+              required: [title, kind]
+              properties:
+                title:
+                  type: string
+                kind:
+                  type: string
+                  enum: [book]
+                  x-stainless-const: true
+                copies:
+                  type: integer
+                  default: 3
+                  x-stainless-useDefault: true
+      responses:
+        "200":
+          description: The book.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Book"
+  /books/{id}/shelve:
+    post:
+      operationId: shelveBook
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              x-stainless-param: false
+              properties:
+                shelf:
+                  type: string
+      responses:
+        "204":
+          description: Shelved.
+  /tools:
+    get:
+      operationId: listTools
+      responses:
+        "200":
+          description: The tools.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  name:
+                    type: string
+  /nodes/{id}:
+    get:
+      operationId: getNode
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The node.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Node"
+  /notes:
+    post:
+      operationId: createNote
+      parameters:
+        - name: limit
+          in: query
+          schema:
+            type: integer
+        - name: limit
+          in: header
+          schema:
+            type: string
+        - name: X-Trace
+          in: header
+          schema:
+            type: [string, "null"]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [from]
+              properties:
+                from:
+                  type: string
+                  format: date-time
+      responses:
+        "204":
+          description: Noted.
+  /uploads:
+    post:
+      operationId: upload
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [files]
+              properties:
+                files:
+                  type: array
+                  items:
+                    type: string
+                    format: binary
+                cover:
+                  type: object
+                  properties:
+                    image:
+                      type: string
+                      format: binary
+      responses:
+        "204":
+          description: Uploaded.
+  /pages:
+    get:
+      operationId: listPages
+      parameters:
+        - name: cursor
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The pages.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Room"
+                  meta:
+                    type: object
+                    properties:
+                      next:
+                        type: string

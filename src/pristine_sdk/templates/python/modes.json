@@ -1,0 +1,6 @@
+{
+  "scripts/bootstrap": "100755",
+  "scripts/format": "100755",
+  "scripts/lint": "100755",
+  "scripts/test": "100755"
+}

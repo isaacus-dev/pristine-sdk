@@ -1,0 +1,920 @@
+{{ header }}
+from __future__ import annotations
+
+import json
+import random
+import asyncio
+import inspect
+import threading
+from types import TracebackType
+from typing import TYPE_CHECKING, Any, Dict, List, Type, Deque, Union, Generic, Mapping, TypeVar, Callable, Iterator, Optional, Awaitable, AsyncIterator, cast
+from collections import deque
+from typing_extensions import Self, TypedDict, override
+
+import httpx
+
+from ._qs import Params, Querystring
+from ._types import Omit, Query, Headers
+from ._utils import maybe_transform
+from ._models import construct_type
+from ._base_client import merge_headers
+from ._exceptions import {{ client }}Error, APIStatusError, APITimeoutError, APIConnectionError
+
+if TYPE_CHECKING:
+    from websockets.sync.client import ClientConnection as SyncSocket
+    from websockets.asyncio.client import ClientConnection as AsyncSocket
+
+__all__ = [
+    "ReconnectingEvent",
+    "ReconnectingOverrides",
+    "ReconnectingHandler",
+    "AsyncReconnectingHandler",
+    "WebSocketConnection",
+    "AsyncWebSocketConnection",
+]
+
+ClientEventT = TypeVar("ClientEventT")
+ServerEventT = TypeVar("ServerEventT")
+HandlerT = TypeVar("HandlerT", bound=Callable[..., Any])
+
+RECONNECT_CODES = frozenset({1001, 1005, 1006, 1011, 1012, 1013, 1015})
+"""The close codes after which a connection is opened again, when reconnecting is enabled."""
+
+QUEUE_LIMIT = 1024 * 1024
+"""The most bytes of events held while a connection is opened again."""
+
+
+class ReconnectingEvent:
+    """What a reconnection handler is told before each attempt to open the connection again."""
+
+    attempt: int
+    """The number of this attempt, from 1."""
+
+    max_attempts: int
+    """The most attempts that will be made."""
+
+    delay: float
+    """The seconds waited before this attempt."""
+
+    close_code: int
+    """The close code that ended the connection."""
+
+    def __init__(self, *, attempt: int, max_attempts: int, delay: float, close_code: int) -> None:
+        self.attempt = attempt
+        self.max_attempts = max_attempts
+        self.delay = delay
+        self.close_code = close_code
+
+    @override
+    def __repr__(self) -> str:
+        return f"ReconnectingEvent(attempt={self.attempt}, max_attempts={self.max_attempts}, delay={self.delay}, close_code={self.close_code})"
+
+
+class ReconnectingOverrides(TypedDict, total=False):
+    """What a reconnection handler may return: whether to stop reconnecting, and query parameters and headers added to those of the last connection, replacing any of the same name. Header names are matched without regard to case, and a header given as `omit` is removed."""
+
+    abort: bool
+    extra_query: Query
+    extra_headers: Headers
+
+
+ReconnectingHandler = Callable[[ReconnectingEvent], Optional[ReconnectingOverrides]]
+
+AsyncReconnectingHandler = Callable[
+    [ReconnectingEvent], Union[Optional[ReconnectingOverrides], Awaitable[Optional[ReconnectingOverrides]]]
+]
+
+
+def _missing_dependency() -> {{ client }}Error:
+    return {{ client }}Error("You need to install `{{ project }}[{{ extra }}]` to use websocket methods")
+
+
+def _merged_headers(headers: Mapping[str, str], overrides: Headers) -> Dict[str, str]:
+    """Return the headers with the overrides added, replacing any of the same name without regard to case, and removing any an override gives as `omit`."""
+
+    for name, value in overrides.items():
+        # The type is not checked where the overrides are written, so a value it does not allow is refused.
+        if not isinstance(cast(object, value), (str, Omit)):
+            raise TypeError(f"The header {name} has the value {value!r}, which is neither text nor `omit`")
+
+    merged = merge_headers(headers, overrides)
+
+    return {name: value for name, value in merged.items() if isinstance(value, str)}
+
+
+def _refusal(error: Exception, request: httpx.Request) -> httpx.Response | None:
+    """Return, as an httpx response with its headers, the response with which a server refused a websocket handshake for want of credentials, so that an authentication flow can answer it, such as a digest challenge; or `None` where it did not."""
+
+    from websockets.exceptions import InvalidStatus
+
+    if not isinstance(error, InvalidStatus) or error.response.status_code != 401:
+        return None
+
+    return httpx.Response(401, headers=list(error.response.headers.raw_items()), request=request)
+
+
+def _close_code(error: Exception) -> int:
+    received = getattr(error, "rcvd", None)
+    code = getattr(received, "code", None)
+
+    return code if isinstance(code, int) else 1006
+
+
+class _Held:
+    """An event held while the connection is being opened again."""
+
+    data: str
+    """The event, encoded."""
+
+    size: int
+    """The bytes of the encoded event."""
+
+    sent: bool
+    """Whether the event was sent on a socket that opened the connection again."""
+
+    withdrawn: bool
+    """Whether the send that held the event was interrupted, or its reconnect raised, so that the event is not sent."""
+
+    def __init__(self, data: str) -> None:
+        self.data = data
+        self.size = len(data.encode())
+        self.sent = False
+        self.withdrawn = False
+
+
+class _Connection(Generic[ClientEventT, ServerEventT]):
+    """What the sync and async connections share: the address, the headers, event parsing, handlers, and reconnection settings."""
+
+    def __init__(
+        self,
+        *,
+        url: httpx.URL,
+        query: Mapping[str, object],
+        headers: Mapping[str, str],
+        extra_headers: Headers,
+        querystring: Querystring,
+        event_type: object,
+        client_event_type: object,
+        discriminator: str,
+        auth: httpx.Auth | None,
+        http_client: object,
+        status_error: Callable[[httpx.Response], APIStatusError],
+        on_reconnecting: Callable[[ReconnectingEvent], object] | None,
+        max_retries: int,
+        initial_delay: float,
+        max_delay: float,
+    ) -> None:
+        self._url = url
+        self._query = dict(query)
+        self._headers = _merged_headers(headers, extra_headers)
+        self._querystring = querystring
+        self._event_type = event_type
+        self._client_event_type = client_event_type
+        self._discriminator = discriminator
+        self._auth = auth
+        self._http_client = http_client
+        self._status_error = status_error
+        self._on_reconnecting = on_reconnecting
+        self._max_retries = max_retries
+        self._initial_delay = initial_delay
+        self._max_delay = max_delay
+        self._handlers: Dict[str, List[Callable[..., Any]]] = {}
+        self._queue: Deque[_Held] = deque()
+        self._queued = 0
+        # The connection is closed by the caller's `close`, or once it cannot be opened again. Only the caller's close ends iterating whatever the close was.
+        self._closed = threading.Event()
+        self._closed_by_caller = False
+        # The sync connection's locks. It lets one caller at a time open it again; the others wait, then use the connection it opened.
+        self._lock = threading.Lock()
+        self._reconnecting = threading.Lock()
+        # Each `open` begins a generation, so that an attempt to open the connection again that began before it never puts its socket in place.
+        self._generation: int = 0
+        # The attempts made to open the connection again since it was last open, kept across a reconnect that is interrupted, so that repeated interruptions still reach the most attempts.
+        self._attempt = 0
+
+    @property
+    def url(self) -> str:
+        """The address the connection opens, with its query parameters."""
+
+        return self._address(websocket=True)
+
+    def _address(self, *, websocket: bool) -> str:
+        scheme = self._url.scheme
+
+        if websocket:
+            scheme = "wss" if scheme == "https" else "ws" if scheme == "http" else scheme
+
+        # The query parameters join any the base URL has.
+        query = "&".join(
+            part for part in (self._url.query.decode(), self._querystring.stringify(cast(Params, self._query))) if part
+        )
+
+        return str(self._url.copy_with(scheme=scheme, query=query.encode() if query else None))
+
+    def _handshake_request(self) -> tuple[httpx.Request, Dict[str, str]]:
+        # The authentication flow's own requests, such as one for a token, have the client's timeout, which `send` alone does not apply.
+        timeout = cast(Union[httpx.Client, httpx.AsyncClient], self._http_client).timeout
+        request = httpx.Request(
+            "GET", self._address(websocket=False), headers=self._headers, extensions={"timeout": timeout.as_dict()}
+        )
+
+        return request, dict(request.headers)
+
+    @staticmethod
+    def _changed_headers(request: httpx.Request, before: Dict[str, str]) -> Dict[str, str]:
+        return {name: value for name, value in request.headers.items() if before.get(name) != value}
+
+    def _encode(self, event: object) -> str:
+        if hasattr(event, "to_dict"):
+            return json.dumps(cast(Any, event).to_dict())
+
+        # An event given as a mapping is sent by the names and in the formats the API uses, as a request's parameters are.
+        return json.dumps(maybe_transform(event, self._client_event_type))
+
+    def _parse(self, data: Union[str, bytes]) -> ServerEventT:
+        return cast(ServerEventT, construct_type(type_=self._event_type, value=json.loads(data)))
+
+    def _hold(self, data: str) -> _Held:
+        held = _Held(data)
+
+        if self._queued + held.size > QUEUE_LIMIT:
+            raise {{ client }}Error("The send queue is full while the connection is being opened again")
+
+        self._queue.append(held)
+        self._queued += held.size
+
+        return held
+
+    def _sent(self, held: _Held) -> None:
+        """Mark a held event as sent, and remove it from the queue, unless the queue was emptied while it was sent."""
+
+        held.sent = True
+
+        if self._queue and self._queue[0] is held:
+            self._queue.popleft()
+            self._queued -= held.size
+
+    def _next_held(self) -> _Held | None:
+        """Return the first held event to send, removing any before it that were withdrawn, or `None` where none is held."""
+
+        while self._queue and self._queue[0].withdrawn:
+            self._queued -= self._queue.popleft().size
+
+        return self._queue[0] if self._queue else None
+
+    def _drop(self) -> None:
+        self._queue.clear()
+        self._queued = 0
+
+    def _delay(self, attempt: int) -> float:
+        delay = min(self._initial_delay * 2.0 ** (attempt - 1), self._max_delay)
+
+        return delay * (1 - 0.25 * random.random())
+
+    def _apply(self, result: object) -> bool:
+        """Apply what the reconnection handler returned for an attempt, and return whether to go on."""
+
+        overrides = cast(ReconnectingOverrides, result or {})
+
+        if overrides.get("abort"):
+            return False
+
+        # The headers are checked before anything is changed, so that a refused value changes nothing.
+        headers = _merged_headers(self._headers, overrides.get("extra_headers") or {})
+        self._query.update(overrides.get("extra_query") or {})
+        self._headers = headers
+
+        return True
+
+    def _handlers_of(self, event: object) -> List[Callable[..., Any]]:
+        kind = getattr(event, self._discriminator, None)
+
+        return [*self._handlers.get(str(kind), []), *self._handlers.get("*", [])]
+
+    def on(self, event_type: str) -> Callable[[HandlerT], HandlerT]:
+        """Register a handler of the server events of a type, or of every event for `*`, which `dispatch_events` calls."""
+
+        def register(handler: HandlerT) -> HandlerT:
+            self._handlers.setdefault(event_type, []).append(handler)
+
+            return handler
+
+        return register
+
+
+class WebSocketConnection(_Connection[ClientEventT, ServerEventT]):
+    """A websocket connection, which sends client events and receives server events."""
+
+    _socket: SyncSocket | None = None
+    _closing: threading.Event | None = None
+
+    def open(self) -> None:
+        """Open the connection. Events held by an attempt to open it again that is under way are dropped, and the sends that held them raise, except an event already going out on that attempt's socket."""
+
+        # A socket that is closed, or that the server is closing, may be replaced. Until the new one is in place, the connection is not open. An attempt to open it again that is waiting out its delay stops at once.
+        with self._lock:
+            if self._socket is not None:
+                from websockets.protocol import State
+
+                if self._socket.protocol.state is State.OPEN:
+                    raise {{ client }}Error("The connection is already open")
+
+            if self._closing is not None:
+                self._closing.set()
+
+            self._closing = threading.Event()
+            self._closed.clear()
+            self._closed_by_caller = False
+            self._generation += 1
+            generation = self._generation
+            self._attempt = 0
+            self._socket = None
+            self._drop()
+
+        self._connect(generation)
+
+    def _connect(self, generation: int) -> None:
+        socket = self._handshake()
+
+        # The held events are sent, one at a time and outside the lock, before the socket is put in place. A send that fails on the old socket meanwhile holds its event after them, so it is still sent in order. Each held event leaves the queue once it is sent, so that a failed attempt does not send it twice.
+        try:
+            while True:
+                with self._lock:
+                    if self._closed.is_set() or generation != self._generation:
+                        raise {{ client }}Error("The connection was closed, or opened by another call, while it was being opened")
+
+                    held = self._next_held()
+
+                    if held is None:
+                        self._socket = socket
+
+                        return
+
+                socket.send(held.data)
+
+                with self._lock:
+                    self._sent(held)
+
+        except BaseException:
+            socket.close()
+
+            raise
+
+    def _handshake(self) -> SyncSocket:
+        """Open a socket, with the headers of the client's authentication flow, such as a token it fetches. A handshake the server refuses with status 401 goes back to the flow, which may fetch a new token for one more attempt, as it does for a request."""
+
+        try:
+            from websockets.sync.client import connect
+        except ImportError as exc:
+            raise _missing_dependency() from exc
+
+        if self._auth is None:
+            return connect(self.url, additional_headers=self._headers, max_size=None)
+
+        request, before = self._handshake_request()
+        flow = self._auth.sync_auth_flow(request)
+
+        try:
+            sent = next(flow)
+            retried = False
+
+            while True:
+                # The flow's own requests, such as one for a token, are sent; the handshake itself is the request it yields last.
+                while sent is not request:
+                    try:
+                        response = cast(httpx.Client, self._http_client).send(sent)
+                    except httpx.TimeoutException as exc:
+                        raise APITimeoutError(request=sent) from exc
+                    except httpx.HTTPError as exc:
+                        raise APIConnectionError(request=sent) from exc
+
+                    response.read()
+
+                    # A flow that ends at one of its own requests, such as a refused token request, raises the SDK's error for that response, as a request would.
+                    try:
+                        sent = flow.send(response)
+                    except StopIteration:
+                        raise self._status_error(response) from None
+
+                try:
+                    return connect(
+                        self.url,
+                        additional_headers=_merged_headers(self._headers, self._changed_headers(request, before)),
+                        max_size=None,
+                    )
+                except Exception as exc:
+                    refusal = None if retried else _refusal(exc, request)
+
+                    if refusal is None:
+                        raise
+
+                    retried = True
+
+                    try:
+                        sent = flow.send(refusal)
+                    except StopIteration:
+                        raise exc from None
+
+        finally:
+            flow.close()
+
+    def __enter__(self) -> Self:
+        self.open()
+
+        return self
+
+    def __exit__(
+        self, exc_type: Type[BaseException] | None, exc: BaseException | None, exc_tb: TracebackType | None
+    ) -> None:
+        self.close()
+
+    def send(self, event: Union[ClientEventT, Mapping[str, object]]) -> None:
+        """Send a client event. Where the connection closes in a way it can recover from and reconnecting is enabled, the event is held until the connection is open again, and an error is raised if it cannot be. As on any websocket, an event sent after the server closes the connection but before the close arrives can be lost."""
+
+        from websockets.exceptions import ConnectionClosed
+
+        data = self._encode(event)
+
+        while True:
+            socket = self._socket
+
+            if socket is None:
+                raise {{ client }}Error("The connection is not open")
+
+            try:
+                socket.send(data)
+
+                return
+            except ConnectionClosed as exc:
+                code = _close_code(exc)
+
+                if self._on_reconnecting is None or code not in RECONNECT_CODES or self._closed.is_set():
+                    raise
+
+                # A connection opened again while this send failed has already sent the held events, so the event is sent on it instead.
+                with self._lock:
+                    held = self._hold(data) if self._socket is socket else None
+
+                if held is None:
+                    continue
+
+                # A send that is interrupted, or whose reconnect raises, withdraws its event, so that it is not sent after the caller was told the send failed, unless it is already going out.
+                try:
+                    self._recover(socket, code)
+                except BaseException:
+                    with self._lock:
+                        held.withdrawn = True
+
+                    raise
+
+                if not held.sent:
+                    raise {{ client }}Error("The connection closed before the event could be sent") from exc
+
+                return
+
+    def _recover(self, socket: SyncSocket, code: int) -> None:
+        """Open the connection again after `socket` closed, unless another caller or `open` has replaced it. Where it cannot be opened, the reconnection handler stops it, or the handler raises, the held events are dropped and the connection is closed. A reconnect that is interrupted, as by `KeyboardInterrupt`, leaves the connection and the other held events, so that the next caller opens it again, going on from the attempts already made."""
+
+        with self._reconnecting:
+            # The generation is read with the socket, so that an `open` after the socket was replaced is seen by the reconnect.
+            with self._lock:
+                if self._socket is not socket:
+                    return
+
+                generation = self._generation
+
+            try:
+                opened = self._reconnect(code, generation)
+            except Exception:
+                self._give_up(socket)
+
+                raise
+
+            if not opened:
+                self._give_up(socket)
+
+    def _give_up(self, socket: SyncSocket) -> None:
+        """Close the connection that `socket` could not open again, and drop the held events, unless `socket` was replaced meanwhile. The dead socket stays in place, so that a `recv` raises its close."""
+
+        with self._lock:
+            if self._socket is socket:
+                self._closed.set()
+                self._drop()
+
+    def recv(self) -> ServerEventT:
+        """Wait for the next server event, opening the connection again after a recoverable close if reconnecting is enabled."""
+
+        from websockets.exceptions import ConnectionClosed
+
+        while True:
+            socket = self._socket
+
+            if socket is None:
+                raise {{ client }}Error("The connection is not open")
+
+            try:
+                data = socket.recv()
+            except ConnectionClosed as exc:
+                code = _close_code(exc)
+
+                if self._on_reconnecting is None or code not in RECONNECT_CODES or self._closed.is_set():
+                    raise
+
+                self._recover(socket, code)
+
+                # The close is raised unless another socket is now in place, as it is not when the connection could not be opened again or `open` is opening it.
+                if self._socket is None or self._socket is socket:
+                    raise
+
+                continue
+
+            return self._parse(data)
+
+    def _reconnect(self, code: int, generation: int) -> bool:
+        handler = self._on_reconnecting
+        closing = self._closing
+
+        if handler is None or closing is None:
+            return False
+
+        while self._attempt < self._max_retries:
+            # The attempt is counted under the lock `open` takes to reset the count, so that a reconnect `open` stopped never counts against the next one.
+            with self._lock:
+                if self._closed.is_set() or generation != self._generation:
+                    return False
+
+                self._attempt += 1
+                attempt = self._attempt
+
+            delay = self._delay(attempt)
+            event = ReconnectingEvent(attempt=attempt, max_attempts=self._max_retries, delay=delay, close_code=code)
+
+            result = handler(event)
+
+            # What the handler returned is applied only while the connection is not closed and no `open` has begun since, so that it never changes the connection `open` makes.
+            with self._lock:
+                if self._closed.is_set() or generation != self._generation or not self._apply(result):
+                    return False
+
+            # The wait ends early, and the reconnect stops, when the connection is closed or opened meanwhile.
+            if closing.wait(delay) or generation != self._generation:
+                return False
+
+            try:
+                self._connect(generation)
+            except Exception:
+                continue
+
+            self._attempt = 0
+
+            return True
+
+        return False
+
+    def __iter__(self) -> Iterator[ServerEventT]:
+        from websockets.exceptions import ConnectionClosed, ConnectionClosedOK
+
+        # Iterating ends at the caller's close, without the events the socket received before it, and at a normal close the connection does not try to recover from, as when it has no reconnection handler or the code is not one of `RECONNECT_CODES`. Any other close is raised, including one the connection tried and failed to recover from and one whose recovery the handler stopped.
+        while not self._closed_by_caller:
+            try:
+                yield self.recv()
+            except ConnectionClosed as exc:
+                recoverable = self._on_reconnecting is not None and _close_code(exc) in RECONNECT_CODES
+
+                if self._closed_by_caller or (isinstance(exc, ConnectionClosedOK) and not recoverable):
+                    return
+
+                raise
+
+    def dispatch_events(self) -> None:
+        """Call the registered handlers with each server event until the connection closes. The close is raised unless it is the caller's or a normal close the connection does not try to recover from."""
+
+        for event in self:
+            for handler in self._handlers_of(event):
+                handler(event)
+
+    def close(self, *, code: int = 1000, reason: str = "") -> None:
+        """Close the connection, and stop any attempt to open it again. Events held while it was being opened again are dropped, and the sends that held them raise, except an event already going out on that attempt's socket."""
+
+        # The socket stays in place, so that a `recv` after the close reaches it: it returns any events the socket received before the close, then raises the close.
+        with self._lock:
+            self._closed.set()
+            self._closed_by_caller = True
+            socket = self._socket
+            self._drop()
+
+            if self._closing is not None:
+                self._closing.set()
+
+        if socket is not None:
+            socket.close(code, reason)
+
+
+class AsyncWebSocketConnection(_Connection[ClientEventT, ServerEventT]):
+    """An async websocket connection, which sends client events and receives server events."""
+
+    _socket: AsyncSocket | None = None
+    _closing: asyncio.Event | None = None
+    _reconnecting_async: asyncio.Lock | None = None
+
+    async def open(self) -> None:
+        """Open the connection. Events held by an attempt to open it again that is under way are dropped, and the sends that held them raise, except an event already going out on that attempt's socket."""
+
+        # A socket that is closed, or that the server is closing, may be replaced. Until the new one is in place, the connection is not open. An attempt to open it again that is waiting out its delay stops at once.
+        if self._socket is not None:
+            from websockets.protocol import State
+
+            if self._socket.protocol.state is State.OPEN:
+                raise {{ client }}Error("The connection is already open")
+
+        if self._closing is not None:
+            self._closing.set()
+
+        # The event and the lock are made on the running loop, as Python 3.9 binds them to the loop they are made on.
+        self._closing = asyncio.Event()
+        self._reconnecting_async = asyncio.Lock()
+        self._closed.clear()
+        self._closed_by_caller = False
+        self._generation += 1
+        self._attempt = 0
+        self._socket = None
+        self._drop()
+        await self._connect(self._generation)
+
+    async def _connect(self, generation: int) -> None:
+        socket = await self._handshake()
+
+        # The held events are sent, one at a time, before the socket is put in place. A send that fails on the old socket meanwhile holds its event after them, so it is still sent in order, and nothing awaits between the last check of the queue and the socket taking the old one's place. Each held event leaves the queue once it is sent, so that a failed attempt does not send it twice.
+        try:
+            while not self._closed.is_set() and generation == self._generation:
+                held = self._next_held()
+
+                if held is None:
+                    self._socket = socket
+
+                    return
+
+                await socket.send(held.data)
+                self._sent(held)
+
+            raise {{ client }}Error("The connection was closed, or opened by another call, while it was being opened")
+        except BaseException:
+            await socket.close()
+
+            raise
+
+    async def _handshake(self) -> AsyncSocket:
+        """Open a socket, with the headers of the client's authentication flow, such as a token it fetches. A handshake the server refuses with status 401 goes back to the flow, which may fetch a new token for one more attempt, as it does for a request."""
+
+        try:
+            from websockets.asyncio.client import connect
+        except ImportError as exc:
+            raise _missing_dependency() from exc
+
+        if self._auth is None:
+            return await connect(self.url, additional_headers=self._headers, max_size=None)
+
+        request, before = self._handshake_request()
+        flow = self._auth.async_auth_flow(request)
+
+        try:
+            sent = await flow.__anext__()
+            retried = False
+
+            while True:
+                # The flow's own requests, such as one for a token, are sent; the handshake itself is the request it yields last.
+                while sent is not request:
+                    try:
+                        response = await cast(httpx.AsyncClient, self._http_client).send(sent)
+                    except httpx.TimeoutException as exc:
+                        raise APITimeoutError(request=sent) from exc
+                    except httpx.HTTPError as exc:
+                        raise APIConnectionError(request=sent) from exc
+
+                    await response.aread()
+
+                    # A flow that ends at one of its own requests, such as a refused token request, raises the SDK's error for that response, as a request would.
+                    try:
+                        sent = await flow.asend(response)
+                    except StopAsyncIteration:
+                        raise self._status_error(response) from None
+
+                try:
+                    return await connect(
+                        self.url,
+                        additional_headers=_merged_headers(self._headers, self._changed_headers(request, before)),
+                        max_size=None,
+                    )
+                except Exception as exc:
+                    refusal = None if retried else _refusal(exc, request)
+
+                    if refusal is None:
+                        raise
+
+                    retried = True
+
+                    try:
+                        sent = await flow.asend(refusal)
+                    except StopAsyncIteration:
+                        raise exc from None
+
+        finally:
+            await flow.aclose()
+
+    async def __aenter__(self) -> Self:
+        await self.open()
+
+        return self
+
+    async def __aexit__(
+        self, exc_type: Type[BaseException] | None, exc: BaseException | None, exc_tb: TracebackType | None
+    ) -> None:
+        await self.close()
+
+    async def send(self, event: Union[ClientEventT, Mapping[str, object]]) -> None:
+        """Send a client event. Where the connection closes in a way it can recover from and reconnecting is enabled, the event is held until the connection is open again, and an error is raised if it cannot be. As on any websocket, an event sent after the server closes the connection but before the close arrives can be lost."""
+
+        from websockets.exceptions import ConnectionClosed
+
+        data = self._encode(event)
+
+        while True:
+            socket = self._socket
+
+            if socket is None:
+                raise {{ client }}Error("The connection is not open")
+
+            try:
+                await socket.send(data)
+
+                return
+            except ConnectionClosed as exc:
+                code = _close_code(exc)
+
+                if self._on_reconnecting is None or code not in RECONNECT_CODES or self._closed.is_set():
+                    raise
+
+                # A connection opened again while this send failed has already sent the held events, so the event is sent on it instead.
+                if self._socket is not socket:
+                    continue
+
+                held = self._hold(data)
+
+                # A send that is cancelled, or whose reconnect raises, withdraws its event, so that it is not sent after the caller was told the send failed, unless it is already going out.
+                try:
+                    await self._recover(socket, code)
+                except BaseException:
+                    held.withdrawn = True
+
+                    raise
+
+                if not held.sent:
+                    raise {{ client }}Error("The connection closed before the event could be sent") from exc
+
+                return
+
+    async def _recover(self, socket: AsyncSocket, code: int) -> None:
+        """Open the connection again after `socket` closed, unless another caller or `open` has replaced it. Where it cannot be opened, the reconnection handler stops it, or the handler raises, the held events are dropped and the connection is closed. A reconnect that is cancelled, as by a timeout on the call that began it, leaves the connection and the other held events, so that the next caller opens it again, going on from the attempts already made."""
+
+        assert self._reconnecting_async is not None
+
+        async with self._reconnecting_async:
+            # The generation is read with the socket, so that an `open` after the socket was replaced is seen by the reconnect.
+            if self._socket is not socket:
+                return
+
+            generation = self._generation
+
+            try:
+                opened = await self._reconnect(code, generation)
+            except Exception:
+                self._give_up(socket)
+
+                raise
+
+            if not opened:
+                self._give_up(socket)
+
+    def _give_up(self, socket: AsyncSocket) -> None:
+        """Close the connection that `socket` could not open again, and drop the held events, unless `socket` was replaced meanwhile. The dead socket stays in place, so that a `recv` raises its close."""
+
+        if self._socket is socket:
+            self._closed.set()
+            self._drop()
+
+    async def recv(self) -> ServerEventT:
+        """Wait for the next server event, opening the connection again after a recoverable close if reconnecting is enabled."""
+
+        from websockets.exceptions import ConnectionClosed
+
+        while True:
+            socket = self._socket
+
+            if socket is None:
+                raise {{ client }}Error("The connection is not open")
+
+            try:
+                data = await socket.recv()
+            except ConnectionClosed as exc:
+                code = _close_code(exc)
+
+                if self._on_reconnecting is None or code not in RECONNECT_CODES or self._closed.is_set():
+                    raise
+
+                await self._recover(socket, code)
+
+                # The close is raised unless another socket is now in place, as it is not when the connection could not be opened again or `open` is opening it.
+                if self._socket is None or self._socket is socket:
+                    raise
+
+                continue
+
+            return self._parse(data)
+
+    async def _reconnect(self, code: int, generation: int) -> bool:
+        handler = self._on_reconnecting
+
+        if handler is None:
+            return False
+
+        closing = self._closing
+        assert closing is not None
+
+        while self._attempt < self._max_retries:
+            if self._closed.is_set() or generation != self._generation:
+                return False
+
+            self._attempt += 1
+            delay = self._delay(self._attempt)
+            event = ReconnectingEvent(attempt=self._attempt, max_attempts=self._max_retries, delay=delay, close_code=code)
+
+            # An async handler is awaited.
+            result = handler(event)
+
+            if inspect.isawaitable(result):
+                result = await result
+
+            if self._closed.is_set() or generation != self._generation or not self._apply(result):
+                return False
+
+            # The wait ends early, and the reconnect stops, when the connection is closed or opened meanwhile; `open` makes a new event, so this one is kept.
+            try:
+                await asyncio.wait_for(closing.wait(), timeout=delay)
+
+                return False
+            except asyncio.TimeoutError:
+                pass
+
+            if generation != self._generation:
+                return False
+
+            try:
+                await self._connect(generation)
+            except Exception:
+                continue
+
+            self._attempt = 0
+
+            return True
+
+        return False
+
+    async def __aiter__(self) -> AsyncIterator[ServerEventT]:
+        from websockets.exceptions import ConnectionClosed, ConnectionClosedOK
+
+        # Iterating ends at the caller's close, without the events the socket received before it, and at a normal close the connection does not try to recover from, as when it has no reconnection handler or the code is not one of `RECONNECT_CODES`. Any other close is raised, including one the connection tried and failed to recover from and one whose recovery the handler stopped.
+        while not self._closed_by_caller:
+            try:
+                yield await self.recv()
+            except ConnectionClosed as exc:
+                recoverable = self._on_reconnecting is not None and _close_code(exc) in RECONNECT_CODES
+
+                if self._closed_by_caller or (isinstance(exc, ConnectionClosedOK) and not recoverable):
+                    return
+
+                raise
+
+    async def dispatch_events(self) -> None:
+        """Call the registered handlers with each server event until the connection closes, awaiting those that are async. The close is raised unless it is the caller's or a normal close the connection does not try to recover from."""
+
+        async for event in self:
+            for handler in self._handlers_of(event):
+                result = handler(event)
+
+                if inspect.isawaitable(result):
+                    await cast(Awaitable[object], result)
+
+    async def close(self, *, code: int = 1000, reason: str = "") -> None:
+        """Close the connection, and stop any attempt to open it again. Events held while it was being opened again are dropped, and the sends that held them raise, except an event already going out on that attempt's socket."""
+
+        # The socket stays in place, so that a `recv` after the close reaches it: it returns any events the socket received before the close, then raises the close.
+        self._closed.set()
+        self._closed_by_caller = True
+        socket = self._socket
+        self._drop()
+
+        if self._closing is not None:
+            self._closing.set()
+
+        if socket is not None:
+            await socket.close(code, reason)

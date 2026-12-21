@@ -1,0 +1,11 @@
+// File generated from our OpenAPI spec by Pristine SDK. See CONTRIBUTING.md for details.
+
+import type { @{ client }@ } from '../client';
+
+export abstract class APIResource {
+  protected _client: @{ client }@;
+
+  constructor(client: @{ client }@) {
+    this._client = client;
+  }
+}

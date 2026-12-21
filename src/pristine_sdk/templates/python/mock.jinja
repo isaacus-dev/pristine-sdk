@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+
+set -e
+
+cd "$(dirname "$0")/.."
+
+# Starts a mock server for the API tests at http://127.0.0.1:4010 from the OpenAPI spec, which is `openapi.yaml` unless the first argument names another file or URL.
+if [[ -n "$1" && "$1" != '--'* ]]; then
+  SPEC="$1"
+  shift
+else
+  SPEC="openapi.yaml"
+fi
+
+echo "==> Starting mock server with spec ${SPEC}"
+{% if steady %}
+
+if [ "$1" == "--daemon" ]; then
+  npm exec --package=@stdy/cli@0.22.2 -- steady --port 4010 {{ flags }} "$SPEC" &> .stdy.log &
+  echo $! > .stdy.pid
+
+  # The server is ready once its port answers, and has failed if it stops first.
+  echo -n "Waiting for server"
+  for _ in $(seq 1 300); do
+    if ! kill -0 "$(cat .stdy.pid)" 2>/dev/null; then
+      echo
+      cat .stdy.log
+      exit 1
+    fi
+
+    if curl --silent --output /dev/null http://127.0.0.1:4010; then
+      echo
+      exit 0
+    fi
+
+    echo -n "."
+    sleep 0.1
+  done
+
+  echo
+  cat .stdy.log
+  exit 1
+else
+  npm exec --package=@stdy/cli@0.22.2 -- steady --port 4010 {{ flags }} "$SPEC"
+fi
+{% else %}
+
+if [ "$1" == "--daemon" ]; then
+  npm exec --package=@stoplight/prism-cli@~5.15 -- prism mock "$SPEC" &> .prism.log &
+  echo $! > .prism.pid
+
+  echo -n "Waiting for server"
+  for _ in $(seq 1 300); do
+    if grep -q "✖ fatal" ".prism.log"; then
+      cat .prism.log
+      exit 1
+    fi
+
+    if grep -q "Prism is listening" ".prism.log"; then
+      echo
+      exit 0
+    fi
+
+    echo -n "."
+    sleep 0.1
+  done
+
+  echo
+  cat .prism.log
+  exit 1
+else
+  npm exec --package=@stoplight/prism-cli@~5.15 -- prism mock "$SPEC"
+fi
+{% endif %}

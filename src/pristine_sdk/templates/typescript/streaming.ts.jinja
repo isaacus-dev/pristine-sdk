@@ -1,0 +1,398 @@
+{{ header }}
+import { {{ client }}Error{{ ", APIError" if on_event }} } from './error';
+import { type ReadableStream } from '../internal/shim-types';
+import { makeReadableStream, ReadableStreamToAsyncIterable } from '../internal/shims';
+import { LineDecoder } from '../internal/decoders/line';
+import { isAbortError } from '../internal/errors';
+import { encodeUTF8 } from '../internal/utils/bytes';
+import { type {{ client }} } from '../client';
+
+/**
+ * An event of a stream of server-sent events.
+ */
+export type ServerSentEvent = {
+  /**
+   * The type of the event, or `null` if the stream gives none.
+   */
+  event: string | null;
+
+  /**
+   * The data of the event, with the lines of a value over several lines joined by newlines.
+   */
+  data: string;
+
+  /**
+   * The lines the event was read from.
+   */
+  raw: string[];
+};
+
+/**
+ * How the items of a stream are sent: as server-sent events, as one JSON value a line, or as server-sent events each given as its type and its data.
+ */
+export type StreamFormat = 'sse' | 'jsonl' | 'events';
+{% if on_event %}
+
+/**
+ * The event handlers, in the order they are checked: the kind of match, what it matches, what the stream does, and the property of an event's data that holds an error.
+ */
+const ON_EVENT: ReadonlyArray<readonly [string, string | readonly string[] | null, string, string | null]> = [
+{% for handler in on_event %}
+  {{ handler }},
+{% endfor %}
+];
+{% endif %}
+
+export class Stream<Item> implements AsyncIterable<Item> {
+  /**
+   * Aborts the request, which ends the stream.
+   */
+  controller: AbortController;
+  #client: {{ client }} | undefined;
+
+  constructor(
+    private iterator: () => AsyncIterator<Item>,
+    controller: AbortController,
+    client?: {{ client }},
+  ) {
+    this.controller = controller;
+    this.#client = client;
+  }
+
+  /**
+   * Returns the stream of a response, read in its format.
+   */
+  static fromResponse<Item>(
+    response: Response,
+    controller: AbortController,
+    client?: {{ client }},
+    format: StreamFormat = 'sse',
+  ): Stream<Item> {
+    if (format === 'jsonl') {
+      return Stream.fromJSONLines<Item>(response.body, controller, client);
+    }
+
+    return Stream.fromSSEResponse<Item>(response, controller, client, format === 'events');
+  }
+
+  /**
+   * Returns the stream of a response of server-sent events, whose items are each event's parsed data, or the event's type and its data if `synthesize` is set.
+   */
+  static fromSSEResponse<Item>(
+    response: Response,
+    controller: AbortController,
+    client?: {{ client }},
+    synthesize = false,
+  ): Stream<Item> {
+    let consumed = false;
+
+    async function* iterator(): AsyncIterator<Item, any, undefined> {
+      if (consumed) {
+        throw new {{ client }}Error('Cannot iterate over a consumed stream, use `.tee()` to split the stream.');
+      }
+
+      consumed = true;
+      let finished = false;
+{% if on_event %}
+      let done = false;
+{% endif %}
+
+      try {
+        for await (const sse of readEvents(response, controller)) {
+{% if on_event %}
+          if (done) {
+            continue;
+          }
+
+          const [handle, errorProperty] = match(sse);
+
+          if (handle === 'continue') {
+            continue;
+          }
+
+          if (handle === 'break') {
+            break;
+          }
+
+          if (handle === 'done') {
+            done = true;
+            continue;
+          }
+
+          // An event with no data, such as a `ping` that keeps the connection open, has no JSON to read, so it is passed over unless it is an error.
+          if (!sse.data && handle !== 'error') {
+            continue;
+          }
+
+          const data = sse.data ? parse(sse) : null;
+          raiseForError(data, handle, errorProperty, response);
+{% else %}
+          // An event with no data, such as a `ping` that keeps the connection open, has no JSON to read, so it is passed over.
+          if (!sse.data) {
+            continue;
+          }
+
+          const data = parse(sse);
+{% endif %}
+          yield (synthesize ? { event: sse.event, data } : data) as Item;
+        }
+
+        finished = true;
+      } catch (e) {
+        // A stream the caller aborted ends without an error.
+        if (isAbortError(e)) {
+          return;
+        }
+
+        throw e;
+      } finally {
+        // A stream that ends early closes its connection.
+        if (!finished) {
+          controller.abort();
+        }
+      }
+    }
+
+    return new Stream(iterator, controller, client);
+  }
+
+  /**
+   * Returns the stream of a body of one JSON value a line, such as the one `toReadableStream()` makes.
+   */
+  static fromReadableStream<Item>(
+    readableStream: ReadableStream,
+    controller: AbortController,
+    client?: {{ client }},
+  ): Stream<Item> {
+    return Stream.fromJSONLines<Item>(readableStream, controller, client);
+  }
+
+  private static fromJSONLines<Item>(
+    body: ReadableStream | null,
+    controller: AbortController,
+    client?: {{ client }},
+  ): Stream<Item> {
+    let consumed = false;
+
+    async function* iterator(): AsyncIterator<Item, any, undefined> {
+      if (consumed) {
+        throw new {{ client }}Error('Cannot iterate over a consumed stream, use `.tee()` to split the stream.');
+      }
+
+      consumed = true;
+      let finished = false;
+
+      try {
+        if (!body) {
+          throw new {{ client }}Error('Attempted to iterate over a response with no body');
+        }
+
+        for await (const line of readLines(body)) {
+          if (line.trim()) {
+            yield JSON.parse(line) as Item;
+          }
+        }
+
+        finished = true;
+      } catch (e) {
+        if (isAbortError(e)) {
+          return;
+        }
+
+        throw e;
+      } finally {
+        if (!finished) {
+          controller.abort();
+        }
+      }
+    }
+
+    return new Stream(iterator, controller, client);
+  }
+
+  [Symbol.asyncIterator](): AsyncIterator<Item> {
+    return this.iterator();
+  }
+
+  /**
+   * Splits the stream into two streams that each yield every item, so that it can be read twice.
+   */
+  tee(): [Stream<Item>, Stream<Item>] {
+    const queues: [Promise<IteratorResult<Item>>[], Promise<IteratorResult<Item>>[]] = [[], []];
+    // Each side reads its queue from where it has got to, and drops what it has read only once that is most of the queue, so that reading an item does not move the rest.
+    const starts: [number, number] = [0, 0];
+    const iterator = this.iterator();
+
+    const reader = (side: 0 | 1): AsyncIterator<Item> => ({
+      next: () => {
+        const queue = queues[side];
+
+        if (starts[side] === queue.length) {
+          const result = iterator.next();
+          queues[0].push(result);
+          queues[1].push(result);
+        }
+
+        const result = queue[starts[side]++]!;
+
+        if (starts[side] * 2 > queue.length) {
+          queue.splice(0, starts[side]);
+          starts[side] = 0;
+        }
+
+        return result;
+      },
+    });
+
+    return [
+      new Stream(() => reader(0), this.controller, this.#client),
+      new Stream(() => reader(1), this.controller, this.#client),
+    ];
+  }
+
+  /**
+   * Returns the stream as a `ReadableStream` of one JSON value a line, which `Stream.fromReadableStream` reads back.
+   */
+  toReadableStream(): ReadableStream {
+    const stream = this;
+    let iterator: AsyncIterator<Item>;
+
+    return makeReadableStream({
+      async start() {
+        iterator = stream[Symbol.asyncIterator]();
+      },
+      async pull(controller: any) {
+        try {
+          const { value, done } = await iterator.next();
+
+          if (done) {
+            return controller.close();
+          }
+
+          controller.enqueue(encodeUTF8(JSON.stringify(value) + '\n'));
+        } catch (err) {
+          controller.error(err);
+        }
+      },
+      async cancel() {
+        await iterator.return?.();
+      },
+    });
+  }
+}
+
+/**
+ * Yields the lines of a body, at `\n`, `\r\n`, or `\r`.
+ */
+async function* readLines(body: ReadableStream): AsyncGenerator<string> {
+  const decoder = new LineDecoder();
+
+  for await (const chunk of ReadableStreamToAsyncIterable<Uint8Array>(body)) {
+    yield* decoder.decode(chunk);
+  }
+
+  yield* decoder.flush();
+}
+
+/**
+ * Yields the events of a response of server-sent events. A blank line ends an event, and an event the stream ends before its blank line is dropped. A line that starts with `:` is a comment, and fields other than `event` and `data` are ignored.
+ */
+async function* readEvents(response: Response, controller: AbortController): AsyncGenerator<ServerSentEvent> {
+  if (!response.body) {
+    controller.abort();
+    throw new {{ client }}Error('Attempted to iterate over a response with no body');
+  }
+
+  let event: string | null = null;
+  let data: string[] = [];
+  let raw: string[] = [];
+
+  for await (const line of readLines(response.body)) {
+    if (line === '') {
+      if (event !== null || data.length) {
+        yield { event, data: data.join('\n'), raw };
+      }
+
+      event = null;
+      data = [];
+      raw = [];
+      continue;
+    }
+
+    raw.push(line);
+
+    if (line.startsWith(':')) {
+      continue;
+    }
+
+    const colon = line.indexOf(':');
+    const field = colon === -1 ? line : line.slice(0, colon);
+    const value = colon === -1 ? '' : line.slice(line[colon + 1] === ' ' ? colon + 2 : colon + 1);
+
+    if (field === 'event') {
+      event = value;
+    } else if (field === 'data') {
+      data.push(value);
+    }
+  }
+}
+
+/**
+ * Returns the data of an event, parsed as JSON.
+ */
+function parse(sse: ServerSentEvent): unknown {
+  try {
+    return JSON.parse(sse.data);
+  } catch {
+    throw new {{ client }}Error(`Could not parse the data of a server-sent event as JSON: ${sse.data}`);
+  }
+}
+{% if on_event %}
+
+/**
+ * Returns what the stream does with an event, and the property of its data that holds an error, from the first handler that matches it.
+ */
+function match(sse: ServerSentEvent): readonly [string, string | null] {
+  for (const [kind, matched, handle, errorProperty] of ON_EVENT) {
+    if (kind === 'fallthrough') {
+      return [handle, errorProperty];
+    }
+
+    if (kind === 'data' && typeof matched === 'string' && sse.data.startsWith(matched)) {
+      return [handle, errorProperty];
+    }
+
+    if (
+      kind === 'event' &&
+      (Array.isArray(matched) ? sse.event !== null && matched.includes(sse.event) : sse.event === matched)
+    ) {
+      return [handle, errorProperty];
+    }
+  }
+
+  return ['continue', null];
+}
+
+/**
+ * Throws the error an event carries: the whole event, or the property that holds it, for an error event, and that property where it is set for any other.
+ */
+function raiseForError(data: unknown, handle: string, errorProperty: string | null, response: Response): void {
+  const fields = data && typeof data === 'object' ? (data as Record<string, unknown>) : {};
+  let error = errorProperty ? fields[errorProperty] : undefined;
+
+  if (handle !== 'error' && !error) {
+    return;
+  }
+
+  if (handle === 'error' && error == null) {
+    error = data;
+  }
+
+  throw new APIError(
+    undefined,
+    error as Object | undefined,
+    'An error occurred during streaming',
+    response.headers,
+  );
+}
+{% endif %}

@@ -1,0 +1,67 @@
+@% if release.publish_packages %@# This workflow is triggered when a GitHub release is created.
+# It can also be run manually to re-publish to NPM in case it failed for some reason.
+@% else %@# This workflow publishes to NPM only when it is run manually.
+@% endif %@# You can run this workflow by navigating to https://www.github.com/@{ repository }@/actions/workflows/publish-npm.yml
+name: Publish NPM
+on:
+  workflow_dispatch:
+    inputs:
+      path:
+        description: The path to run the release in, e.g. '.'
+        required: true
+@% if release.publish_packages %@
+  release:
+    types: [published]
+@% endif %@
+jobs:
+  publish:
+    name: publish
+    runs-on: ubuntu-latest
+@% if release.environment %@    environment: @{ release.environment | yaml }@
+@% endif %@    permissions:
+      contents: write
+@% if release.oidc or (jsr and not jsr.token) %@      id-token: write
+@% endif %@
+
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Set up Node
+        uses: actions/setup-node@3235b876344d2a9aa001b8d1453c930bba69e610 # v3.9.1
+        with:
+          node-version: '24'
+@% if pnpm %@
+      - name: Install pnpm
+        run: npm install -g pnpm@10.34.9
+@% endif %@@% if release.oidc %@
+      # Publishing with an OIDC token needs npm 11.5.1 or later.
+      - name: Update npm
+        run: npm install -g npm@11.21.2
+@% endif %@
+      - name: Install dependencies
+        run: |
+          @{ pm }@ install
+
+@% if npm %@      # The script takes JSON whose `paths_released` is itself JSON, which node writes so that any path arrives as it was given.
+      - name: Publish to NPM
+        run: |
+          @{ pm }@ tsn scripts/publish-packages.ts "$(node -e 'console.log(JSON.stringify({ paths_released: JSON.stringify([process.env.INPUT_PATH || "."]) }))')"
+        env:
+          INPUT_PATH: ${{ github.event.inputs.path }}
+@% if not release.oidc %@          NPM_TOKEN: ${{ @% if not env[:1].isdigit() %@secrets.@{ env }@_NPM_TOKEN || @% endif %@secrets.NPM_TOKEN }}
+@% endif %@@% endif %@@% if jsr %@
+      - name: Publish to JSR
+        run: |
+          ./scripts/build-deno
+          cd dist-deno
+          npx --yes jsr@0.14.3 publish --allow-slow-types@% if jsr.token %@ --token "$JSR_TOKEN"@% endif %@
+@% if jsr.token %@        env:
+          JSR_TOKEN: ${{ @% if not env[:1].isdigit() %@secrets.@{ env }@_JSR_TOKEN || @% endif %@secrets.JSR_TOKEN }}
+@% endif %@@% endif %@@% if release.assets %@
+      - name: Upload release assets
+        run: |
+          gh release upload "$TAG" @% for name, path in release.assets %@@{ (path ~ "#" ~ name) | sh }@ @% endfor %@--clobber
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+@% endif %@

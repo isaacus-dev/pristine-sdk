@@ -1,0 +1,63 @@
+{{ header }}
+/**
+ * Splits text that arrives in chunks into lines, at `\n`, `\r\n`, or `\r`, wherever the chunks break.
+ */
+export class LineDecoder {
+  // The pieces of the unfinished line, none with a line break, are joined only when it ends, so that a long line in many chunks is read once.
+  #pieces: string[] = [];
+  // A chunk that ends with `\r` ends its line there, so a `\n` that starts the next chunk is the rest of that `\r\n`.
+  #afterReturn = false;
+  #decoder = new TextDecoder();
+
+  /**
+   * Returns the lines a chunk completes, keeping any unfinished line for the next chunk.
+   */
+  decode(chunk: Uint8Array | string): string[] {
+    let text = typeof chunk === 'string' ? chunk : this.#decoder.decode(chunk, { stream: true });
+
+    if (!text) {
+      return [];
+    }
+
+    if (this.#afterReturn && text.startsWith('\n')) {
+      text = text.slice(1);
+    }
+
+    this.#afterReturn = text.endsWith('\r');
+
+    const lines: string[] = [];
+    const lineBreak = /\r\n|\r|\n/g;
+    let start = 0;
+
+    for (let found = lineBreak.exec(text); found; found = lineBreak.exec(text)) {
+      const line = text.slice(start, found.index);
+
+      if (this.#pieces.length) {
+        this.#pieces.push(line);
+        lines.push(this.#pieces.join(''));
+        this.#pieces = [];
+      } else {
+        lines.push(line);
+      }
+
+      start = found.index + found[0].length;
+    }
+
+    if (start < text.length) {
+      this.#pieces.push(text.slice(start));
+    }
+
+    return lines;
+  }
+
+  /**
+   * Returns the last line, which no line break ended.
+   */
+  flush(): string[] {
+    const rest = this.#pieces.join('') + this.#decoder.decode();
+    this.#pieces = [];
+    this.#afterReturn = false;
+
+    return rest ? [rest] : [];
+  }
+}

@@ -1,0 +1,14 @@
+# File generated from our OpenAPI spec by Pristine SDK. See CONTRIBUTING.md for details.
+
+import httpx
+
+RAW_RESPONSE_HEADER = "X-@{ header }@-Raw-Response"
+OVERRIDE_CAST_TO_HEADER = "____@{ package }@_override_cast_to"
+
+# default timeout is @{ timeout_words }@
+DEFAULT_TIMEOUT = httpx.Timeout(timeout=@{ timeout }@, connect=5.0)
+DEFAULT_MAX_RETRIES = @{ max_retries }@
+DEFAULT_CONNECTION_LIMITS = httpx.Limits(max_connections=@{ max_connections }@, max_keepalive_connections=@{ max_keepalive_connections }@@% if keepalive_expiry is not none %@, keepalive_expiry=@{ keepalive_expiry }@@% endif %@)
+
+INITIAL_RETRY_DELAY = @{ initial_retry_delay }@
+MAX_RETRY_DELAY = @{ max_retry_delay }@

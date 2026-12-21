@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+
+set -eux
+mkdir -p dist
+@% if use_uv %@uv build --clear
+@% else %@rye build --clean
+@% endif %@@% if release.oidc %@uv publish --trusted-publishing always
+@% elif use_uv %@uv publish --token=$PYPI_TOKEN
+@% else %@rye publish --yes --token=$PYPI_TOKEN
+@% endif %@

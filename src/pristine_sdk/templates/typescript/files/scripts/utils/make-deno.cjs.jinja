@@ -1,0 +1,46 @@
+// Make a copy of the source publishable to JSR: give each relative import its file's extension, drop the types the Node build looks up in neighbouring `node_modules` folders, and add `jsr.json`.
+const fs = require('fs');
+const path = require('path');
+
+const [root, name] = process.argv.slice(2);
+const version = JSON.parse(fs.readFileSync('package.json', 'utf8')).version;
+const pattern = /((?:from|import)\s*\(?\s*['"])(\.{1,2}\/[^'"]*)(['"])/g;
+const nodeTypes = /^(type \w+ =).*\bnode_modules\/.*$/gm;
+
+function resolve(file, specifier) {
+  const target = path.resolve(path.dirname(file), specifier);
+
+  if (fs.existsSync(`${target}.ts`)) {
+    return `${specifier}.ts`;
+  }
+
+  if (fs.existsSync(path.join(target, 'index.ts'))) {
+    return `${specifier}/index.ts`;
+  }
+
+  return specifier;
+}
+
+function walk(dir) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const file = path.join(dir, entry.name);
+
+    if (entry.isDirectory()) {
+      walk(file);
+    } else if (file.endsWith('.ts')) {
+      const source = fs.readFileSync(file, 'utf8').replace(nodeTypes, '$1 never;');
+      fs.writeFileSync(file, source.replace(pattern, (_, start, specifier, end) => start + resolve(file, specifier) + end));
+    }
+  }
+}
+
+walk(root);
+fs.writeFileSync(
+  path.join(root, 'jsr.json'),
+  // The repository ignores `dist-deno`, and JSR leaves out what Git ignores unless the package excludes it from that.
+  JSON.stringify(
+    { name, version, exports: './index.ts', publish: { include: ['**/*.ts', 'README.md', 'LICENSE'], exclude: ['!.'] } },
+    null,
+    2,
+  ) + '\n',
+);

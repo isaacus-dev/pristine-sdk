@@ -1,0 +1,201 @@
+{% import "macros.jinja" as macros %}
+{{ header }}
+from __future__ import annotations
+
+{% if methods or webhooks or sockets %}
+import os
+{% if webhooks %}
+import json
+{% endif %}
+from typing import Any, Dict, List, Type, Union, Mapping, Iterable, Optional, cast
+from typing_extensions import Literal, overload
+
+import typing_extensions
+{% for line in imports %}
+{{ line }}
+{% endfor %}
+import httpx
+
+{% for module in modules %}
+from {{ root }}types{{ types }} import {{ module }}
+{% endfor %}
+from {{ root }}_types import Body, Omit, Query, Headers, NoneType, NotGiven, FileTypes, SequenceNotStr, omit, not_given
+from {{ root }}_utils import path_template, extract_files, {{ "transform, " if sockets }}{{ "required_args, " if methods | selectattr("required_args") | list }}maybe_transform, strip_not_given, async_maybe_transform, is_given
+from {{ root }}_files import read_file_content, deepcopy_with_paths, async_read_file_content
+from {{ root }}_utils._json import json_null
+from {{ root }}_compat import cached_property
+from {{ root }}_resource import SyncAPIResource, AsyncAPIResource
+from {{ root }}_response import BinaryAPIResponse, AsyncBinaryAPIResponse, StreamedBinaryAPIResponse, AsyncStreamedBinaryAPIResponse, to_raw_response_wrapper, to_streamed_response_wrapper, async_to_raw_response_wrapper, to_custom_raw_response_wrapper, async_to_streamed_response_wrapper, to_custom_streamed_response_wrapper, async_to_custom_raw_response_wrapper, async_to_custom_streamed_response_wrapper
+from {{ root }}_constants import DEFAULT_TIMEOUT, DEFAULT_MAX_RETRIES
+from {{ root }}_streaming import Stream, AsyncStream
+{% if webhooks %}
+from {{ root }}_types import HeadersLike
+from {{ root }}_models import construct_type
+from {{ root }}_exceptions import {{ client }}Error
+{% endif %}
+{% if sockets %}
+from {{ root }}_websockets import (
+    ReconnectingHandler,
+    WebSocketConnection,
+    AsyncReconnectingHandler,
+    AsyncWebSocketConnection,
+)
+{% endif %}
+{% if wrappers %}
+from {{ root }}_wrappers import {{ wrappers | join(", ") }}
+{% endif %}
+{% if pages %}
+from {{ root }}pagination import {% for page in pages %}Sync{{ page }}, Async{{ page }}{{ ", " if not loop.last }}{% endfor %}
+
+{% endif %}
+from {{ root }}_base_client import AsyncPaginator, {{ "header_text, " if header_text }}{{ "merge_headers, " if sockets }}make_request_options
+{% else %}
+from {{ root }}_compat import cached_property
+from {{ root }}_resource import SyncAPIResource, AsyncAPIResource
+{% endif %}
+{% if subs %}
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+{% for sub, sub_cls, doc, sub_module in subs %}
+    from {{ sub_module }} import (
+        {{ sub_cls }}Resource,
+        Async{{ sub_cls }}Resource,
+        {{ sub_cls }}ResourceWithRawResponse,
+        Async{{ sub_cls }}ResourceWithRawResponse,
+        {{ sub_cls }}ResourceWithStreamingResponse,
+        Async{{ sub_cls }}ResourceWithStreamingResponse,
+    )
+{% endfor %}
+
+else:
+    # A nested resource's module is imported when one of its names is first used, so that using this resource does not import those beneath it.
+    _MODULES = {
+        f"{prefix}{name}Resource{suffix}": module
+        for name, module in [{% for sub, sub_cls, doc, sub_module in subs %}("{{ sub_cls }}", "{{ sub_module }}"){{ ", " if not loop.last }}{% endfor %}]
+        for prefix in ("", "Async")
+        for suffix in ("", "WithRawResponse", "WithStreamingResponse")
+    }
+
+    def __getattr__(name: str) -> object:
+        if name not in _MODULES:
+            raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+        import importlib
+
+        value = getattr(importlib.import_module(_MODULES[name], __package__), name)
+        globals()[name] = value
+        return value
+{% endif %}
+
+__all__ = ["{{ cls }}Resource", "Async{{ cls }}Resource"{% for s in sockets %}, "{{ s.cls }}", "Async{{ s.cls }}"{% endfor %}]
+{% for prefix, base, sync in [("", "Sync", true), ("Async", "Async", false)] %}
+
+
+class {{ prefix }}{{ cls }}Resource({{ base }}APIResource):
+{% if class_doc %}
+{{ class_doc }}
+
+{% endif %}
+{% for sub, sub_cls, doc, sub_module in subs %}
+    @cached_property
+    def {{ sub }}(self) -> {{ prefix }}{{ sub_cls }}Resource:
+{% if doc %}
+{{ doc }}
+{% endif %}
+        from {{ sub_module }} import {{ prefix }}{{ sub_cls }}Resource
+
+        return {{ prefix }}{{ sub_cls }}Resource(self._client)
+
+{% endfor %}
+    @cached_property
+    def with_raw_response(self) -> {{ prefix }}{{ cls }}ResourceWithRawResponse:
+        """
+        This property can be used as a prefix for any HTTP method call to return
+        the raw response object instead of the parsed content.
+
+        For more information, see {{ repository }}#accessing-raw-response-data-eg-headers
+        """
+        return {{ prefix }}{{ cls }}ResourceWithRawResponse(self)
+
+    @cached_property
+    def with_streaming_response(self) -> {{ prefix }}{{ cls }}ResourceWithStreamingResponse:
+        """
+        An alternative to `.with_raw_response` that doesn't eagerly read the response body.
+
+        For more information, see {{ repository }}#with_streaming_response
+        """
+        return {{ prefix }}{{ cls }}ResourceWithStreamingResponse(self)
+{% for m in methods %}
+
+{{ macros.define(m, sync) }}
+{%- endfor %}
+{% for a in aliases %}
+
+    {{ macros.alias(a) }}
+{% endfor %}
+{% for w in webhooks %}
+
+{{ macros.unwrap(w, client, project, webhooks_extra) }}
+{%- endfor %}
+{% for s in sockets %}
+
+{{ macros.connect(s, sync) }}
+{%- endfor %}
+{% endfor %}
+{% for s in sockets %}
+{% for prefix, sync in [("", true), ("Async", false)] %}
+{% for space in s.namespaces %}
+
+
+class {{ prefix }}{{ space.cls }}{% if space.root %}({{ prefix }}WebSocketConnection[{{ s.client_event }}, {{ s.server }}]){% endif %}:
+{% if space.root %}
+    """A connection opened by `{{ s.name }}`, which sends client events and receives server events."""
+{% else %}
+    """Helpers that send client events."""
+
+    def __init__(self, connection: {{ prefix }}{{ s.cls }}) -> None:
+        self._connection = connection
+{% endif %}
+{% for child, child_cls in space.children %}
+
+    @cached_property
+    def {{ child }}(self) -> {{ prefix }}{{ child_cls }}:
+        return {{ prefix }}{{ child_cls }}({{ "self" if space.root else "self._connection" }})
+{% endfor %}
+{% for helper in space.methods %}
+
+{{ macros.send(helper, sync, space.root) }}
+{%- endfor %}
+{% if not space.children and not space.methods and space.root %}
+    pass
+{% endif %}
+{% endfor %}
+{% endfor %}
+{% endfor %}
+{% for kind in ["Raw", "Streaming"] %}
+{% for prefix, sync in [("", true), ("Async", false)] %}
+
+
+class {{ prefix }}{{ cls }}ResourceWith{{ kind }}Response:
+    def __init__(self, {{ attr }}: {{ prefix }}{{ cls }}Resource) -> None:
+        self._{{ attr }} = {{ attr }}
+{% for m in methods + aliases %}
+{% if loop.first %}
+
+{% endif %}
+{{ macros.wrapper(m, attr, kind, sync) }}
+{% endfor %}
+{% for sub, sub_cls, doc, sub_module in subs %}
+
+    @cached_property
+    def {{ sub }}(self) -> {{ prefix }}{{ sub_cls }}ResourceWith{{ kind }}Response:
+{% if doc %}
+{{ doc }}
+{% endif %}
+        from {{ sub_module }} import {{ prefix }}{{ sub_cls }}ResourceWith{{ kind }}Response
+
+        return {{ prefix }}{{ sub_cls }}ResourceWith{{ kind }}Response(self._{{ attr }}.{{ sub }})
+{% endfor %}
+{% endfor %}
+{% endfor %}

@@ -1,0 +1,449 @@
+{#- The parts of a resource module or the client that render methods. A method is rendered once for the sync class and once for the async class. -#}
+
+{% macro returns(m, sync, mode=none) -%}
+{% set stream = ("" if sync else "Async") ~ m.stream_cls ~ "[" ~ (m.event or m.response) ~ "]" %}
+{% if mode == "stream" %}{{ stream }}{% elif mode == "either" %}{{ m.response }} | {{ stream }}{% elif mode == "json" %}{{ m.response }}{% elif m.page %}{{ ("Sync" ~ m.page ~ "[" ~ m.response ~ "]") if sync else ("AsyncPaginator[" ~ m.response ~ ", Async" ~ m.page ~ "[" ~ m.response ~ "]]") }}{% elif m.response_kind == "binary" %}{{ "Optional[" if m.optional }}{{ "" if sync else "Async" }}BinaryAPIResponse{{ "]" if m.optional }}{% elif m.response_kind == "stream" %}{{ stream }}{% else %}{{ m.response }}{% endif %}
+{%- endmacro %}
+
+{# The type system refuses a literal of several values inside `Type[...]`, so the envelope of a literal is passed to cast to as `Any`. Text is cast to `str`, as a response without a body is `None` before it is cast. #}
+{% macro cast_to(m, sync) -%}
+{% if m.response_kind == "binary" %}{{ "" if sync else "Async" }}BinaryAPIResponse{% elif m.response_kind == "none" %}NoneType{% elif m.response_kind == "text" %}str{% elif m.unwrap and m.literal %}cast(Any, {{ m.unwrap }}[{{ m.response }}]){% elif m.unwrap %}cast(Type[{{ m.response }}], {{ m.unwrap }}[{{ m.response }}]){% else %}{{ m.response }}{% endif %}
+{%- endmacro %}
+
+{% macro path(m, client) -%}
+{# A method with a server of its own is sent there where the client chose its base URL, and to the base URL the caller set otherwise. #}
+{% set route = ("(" ~ (m.route | py) ~ " if " ~ client ~ "._base_url_chosen else " ~ (m.local_route | py) ~ ")") if m.local_route else (m.route | py) %}
+{% if m.path_args %}path_template({{ route }}, {% for arg, _, value in m.path_args %}{{ arg }}={{ value }}{{ ", " if not loop.last }}{% endfor %}){% else %}{{ route }}{% endif %}
+{%- endmacro %}
+
+{% macro define(m, sync, indent="    ", on_client=false) %}
+{# A resource reaches the client through `self._client` and its request methods through `self._get` and the like; the client is its own. A method that streams only when asked, or whose body is a union of objects, has an overload for each way it is called, then the implementation. #}
+{% set owner = "self." if on_client else "self._" %}
+{% set paged = m.page is not none %}
+{% set wait = "" if sync or paged else "await " %}
+{% set transform = "maybe_transform" if sync or paged else "async_maybe_transform" %}
+{% for overload in m.overloads %}
+{{ indent }}@overload
+{{ head(m, sync, indent, overload.signature, returns(m, sync, overload.mode)) }}
+{{ docs(m, indent, overload.args) }}
+{{ indent }}    ...
+
+{% endfor %}
+{% if m.overloads %}
+{% if m.required_args %}
+{{ indent }}@required_args({% for names in m.required_args %}[{% for name in names %}{{ name | py }}{{ ", " if not loop.last }}{% endfor %}]{{ ", " if not loop.last }}{% endfor %})
+{% endif %}
+{{ head(m, sync, indent, m.impl_signature, returns(m, sync, m.impl_mode)) }}
+{% else %}
+{{ head(m, sync, indent, m.signature, returns(m, sync)) }}
+{{ docs(m, indent, m.args) }}
+{% endif %}
+{{ body(m, sync, indent, on_client, owner, paged, wait, transform) }}
+{%- endmacro %}
+
+{% macro head(m, sync, indent, signature, returned) -%}
+{% if m.deprecated %}
+{{ indent }}@typing_extensions.deprecated({{ m.deprecated }})
+{% endif %}
+{{ indent }}{{ "def" if sync or m.page is not none else "async def" }} {{ m.name }}(
+{{ indent }}    self,
+{% for line in m.positional %}
+{{ indent }}    {{ line }}
+{% endfor %}
+{{ indent }}    *,
+{% for line in signature %}
+{{ indent }}    {{ line }}
+{% endfor %}
+{{ indent }}    # Use the following arguments if you need to pass additional parameters to the API that aren't available via kwargs.
+{{ indent }}    # The extra values given here take precedence over values defined on the client or passed to this method.
+{{ indent }}    extra_headers: Headers | None = None,
+{{ indent }}    extra_query: Query | None = None,
+{{ indent }}    extra_body: Body | None = None,
+{{ indent }}    timeout: float | httpx.Timeout | None | NotGiven = not_given,
+{% if m.idempotency %}
+{{ indent }}    idempotency_key: str | None = None,
+{% endif %}
+{{ indent }}) -> {{ returned }}:
+{%- endmacro %}
+
+{% macro docs(m, indent, args) -%}
+{# A method that takes no argument of its own documents none of the request options, and one with no description has no docstring. #}
+{% if not m.takes_arguments and not m.idempotency %}
+{% if m.method_doc and (m.method_summary or "\n" in m.method_doc) %}
+{{ indent }}    """{{ m.method_summary }}
+{% if m.method_summary %}
+
+{% endif %}
+{{ m.method_doc }}
+{{ indent }}    """
+{%- elif m.method_summary or m.method_doc %}
+{{ indent }}    """{{ (m.method_summary or m.method_doc | trim) | closed }}"""
+{%- endif %}
+{% else %}
+{{ indent }}    """{{ m.method_summary }}
+{% if m.method_summary %}
+
+{% endif %}
+{% if m.method_doc %}
+{{ m.method_doc }}
+
+{% endif %}
+{{ indent }}    Args:
+{% if args %}
+{{ args }}
+
+{% endif %}
+{{ indent }}      extra_headers: Send extra headers
+
+{{ indent }}      extra_query: Add additional query parameters to the request
+
+{{ indent }}      extra_body: Add additional JSON properties to the request
+
+{{ indent }}      timeout: Override the client-level default timeout for this request, in seconds
+{% if m.idempotency %}
+
+{{ indent }}      idempotency_key: Specify a custom idempotency key for this request
+{% endif %}
+{{ indent }}    """
+{%- endif %}
+{%- endmacro %}
+
+{% macro body(m, sync, indent, on_client, owner, paged, wait, transform) -%}
+{% set client = "self" if on_client else "self._client" %}
+{% for arg, option, positional, default in m.fills %}
+{% if positional %}
+{{ indent }}    if {{ arg }} is None:
+{{ indent }}        {{ arg }} = {{ client }}.{{ option }}{% if default is not none %} if {{ client }}.{{ option }} is not None else {{ default }}{% endif %}
+
+{% elif default is not none %}
+{{ indent }}    if not is_given({{ arg }}):
+{{ indent }}        {{ arg }} = {{ client }}.{{ option }} if {{ client }}.{{ option }} is not None else {{ default }}
+{% else %}
+{{ indent }}    if not is_given({{ arg }}) and {{ client }}.{{ option }} is not None:
+{{ indent }}        {{ arg }} = {{ client }}.{{ option }}
+{% endif %}
+{% endfor %}
+{% for arg, check, _ in m.path_args %}
+{% if check %}
+{{ indent }}    if not {{ arg }}:
+{{ indent }}        raise ValueError(f"Expected a non-empty value for `{{ arg }}` but received {{ "{" }}{{ arg }}!r{{ "}" }}")
+{% endif %}
+{% endfor %}
+{% if m.timeout is not none %}
+{{ indent }}    if not is_given(timeout) and {{ "self" if on_client else "self._client" }}.timeout == DEFAULT_TIMEOUT:
+{{ indent }}        timeout = {{ m.timeout }}
+{% endif %}
+{% if m.max_retries is not none %}
+{{ indent }}    max_retries = {{ m.max_retries }} if {{ "self" if on_client else "self._client" }}.max_retries == DEFAULT_MAX_RETRIES else not_given
+{% endif %}
+{% if m.headers %}
+{{ indent }}    extra_headers = {
+{{ indent }}        **strip_not_given(
+{{ indent }}            {
+{% for line in m.headers %}
+{{ indent }}                {{ line }}
+{% endfor %}
+{{ indent }}            }
+{{ indent }}        ),
+{{ indent }}        **(extra_headers or {}),
+{{ indent }}    }
+{% endif %}
+{% for key, value in m.static_headers %}
+{{ indent }}    extra_headers = {{ "{" }}{{ key | py }}: {{ value | py }}, **(extra_headers or {})}
+{% endfor %}
+{# A multipart body the method takes whole is a mapping of its parts, so the argument keeps the name `body`. #}
+{% set form = "form" if m.whole else "body" %}
+{% if m.multipart %}
+{{ indent }}    {{ form }} = deepcopy_with_paths(
+{% if m.whole %}
+{{ indent }}        {{ wait }}{{ transform }}({{ m.whole }}, {{ m.whole_type }}),
+{% else %}
+{{ indent }}        {{ wait }}{{ transform }}({{ "{" }}{{ m.body | join(", ") }}{{ "," if m.body | length > 1 }}{{ "}" }}, {{ m.params_expr }}),
+{% endif %}
+{{ indent }}        [{{ m.files | join(", ") }}],
+{{ indent }}    )
+{{ indent }}    extracted_files = extract_files(cast(Mapping[str, object], {{ form }}), paths=[{{ m.files | join(", ") }}]{% if m.array_format != "brackets" %}, array_format="{{ m.array_format }}"{% endif %})
+{{ indent }}    # It should be noted that the actual Content-Type header that will be
+{{ indent }}    # sent to the server will contain a `boundary` parameter, e.g.
+{{ indent }}    # multipart/form-data; boundary=---abc--
+{% if m.json_without_files %}
+{{ indent }}    # The operation also takes the body as JSON, which a call that gives no file sends.
+{{ indent }}    if extracted_files:
+{{ indent }}        extra_headers = {"Content-Type": "multipart/form-data", **(extra_headers or {})}
+{% endif %}
+{% endif %}
+{# A union is passed as the type to cast to through `cast`, and the value returned is cast back to the type the method returns, except for a stream, whose class gives it, as is a literal unwrapped from an envelope. Python before 3.10 cannot join types with `|`, so a method that streams when asked names its type as text. #}
+{% set union = m.union and not paged and not m.unwrap %}
+{% set cast_back = union or (m.unwrap and m.literal and not paged) %}
+{% set returned = (returns(m, sync, "either") | string | py) if m.flag else m.response %}
+{{ indent }}    return {% if cast_back and m.response_kind != "stream" %}cast({{ returned }}, {% endif %}{{ wait }}{% if m.send %}self._send{% else %}{{ owner }}{{ "get_api_list" if paged else m.verb }}{% endif %}(
+{% if m.send %}
+{{ indent }}        "{{ m.verb }}",
+{% endif %}
+{{ indent }}        {{ path(m, client) }},
+{% if paged %}
+{{ indent }}        page={{ "Sync" if sync else "Async" }}{{ m.page }}[{{ m.response }}],
+{% endif %}
+{% if m.multipart %}
+{# A multipart body the operation does not require is no body where the call gives none of its properties or files. #}
+{{ indent }}        body={% if m.optional_body and not m.whole %}None if not ({{ form }} or extracted_files) else {% endif %}{% if m.form_body %}FormBody({{ form }}, {{ m.form_body }}){% else %}{{ form }}{% endif %},
+{{ indent }}        files=extracted_files,
+{% elif m.body %}
+{# A body the operation does not require is sent only where the call gives one of its properties, as an empty mapping is falsy. #}
+{{ indent }}        body={% if m.form_body %}FormBody({% endif %}{{ wait }}{{ transform }}({{ "{" }}{{ m.body | join(", ") }}{{ "," if m.body | length > 1 }}{{ "}" }}, {{ m.params_expr }}){% if m.form_body %}, {{ m.form_body }}){% endif %}{% if m.optional_body %} or None{% endif %},
+{% elif m.whole and m.whole_binary %}
+{{ indent }}        content={% if m.whole_optional %}None if isinstance({{ m.whole }}, Omit) else {% endif %}{% if wait %}await async_read_file_content{% else %}read_file_content{% endif %}({{ m.whole }}) if isinstance({{ m.whole }}, os.PathLike) else {{ m.whole }},
+{% elif m.whole %}
+{# A body of `None` is no body, so a body whose schema allows `null` is sent as JSON `null` where the call gives `None`. A form taken whole is written as its `encoding` says. #}
+{{ indent }}        body={% if m.whole_null %}json_null if {{ m.whole }} is None else {% endif %}{% if m.form_body %}FormBody({% endif %}{{ wait }}{{ transform }}({{ m.whole }}, {{ m.whole_type }}){% if m.form_body %}, {{ m.form_body }}){% endif %},
+{% elif m.empty_body %}
+{{ indent }}        body={% if m.form_body %}FormBody({}, {{ m.form_body }}){% else %}{}{% endif %},
+{% endif %}
+{{ indent }}        options=make_request_options({{ options(m, wait, transform) }}),
+{% if paged and m.union %}
+{{ indent }}        # A union is no class, so it is passed as the type of the items through `cast`.
+{{ indent }}        model=cast(Any, {{ m.response }}),
+{% elif paged %}
+{{ indent }}        model={{ m.response }},
+{% if m.verb != "get" %}
+{{ indent }}        method="{{ m.verb }}",
+{% endif %}
+{% elif union %}
+{{ indent }}        # A union is no class, so it is passed as the type to cast to through `cast`.
+{{ indent }}        cast_to=cast(Any, {{ m.response }}),
+{% else %}
+{{ indent }}        cast_to={{ cast_to(m, sync) }},
+{% endif %}
+{% if m.response_kind == "stream" %}
+{{ indent }}        stream=True,
+{{ indent }}        stream_cls={{ "" if sync else "Async" }}{{ m.stream_cls }}[{{ m.response }}],
+{% elif m.flag %}
+{{ indent }}        stream={{ m.flag }} or False,
+{{ indent }}        stream_cls={{ "" if sync else "Async" }}{{ m.stream_cls }}[{{ m.event }}],
+{% endif %}
+{{ indent }}    ){% if cast_back and m.response_kind != "stream" %}){% endif %}
+{% endmacro %}
+
+{% macro options(m, wait, transform) -%}
+extra_headers=extra_headers, extra_query=extra_query, extra_body=extra_body, timeout=timeout
+{%- if m.idempotency %}, idempotency_key=idempotency_key{% endif %}
+{%- if m.query and m.query_styles %}, query=style_query({{ wait }}{{ transform }}({{ "{" }}{{ m.query | join(", ") }}{{ "," if m.query | length > 1 }}{{ "}" }}, {{ m.params_expr }}), {{ m.query_styles }}){% elif m.query %}, query={{ wait }}{{ transform }}({{ "{" }}{{ m.query | join(", ") }}{{ "," if m.query | length > 1 }}{{ "}" }}, {{ m.params_expr }}){% endif %}
+{%- if m.unwrap %}, post_parser={{ m.unwrap }}[{{ m.response }}]._unwrapper{% endif %}
+{%- if m.security is not none %}, security={{ m.security }}{% endif %}
+{%- if m.max_retries is not none %}, max_retries=max_retries{% endif %}
+{%- if m.empty_statuses %}, empty_statuses={{ m.empty_statuses }}{% endif %}
+{%- if m.response_kind == "text" %}, text_response=True{% endif %}
+{%- endmacro %}
+
+{% macro wrapper(m, owner, kind, sync) -%}
+{% set binary = m.response_kind == "binary" %}
+{% if kind == "Raw" %}
+{% set function = ("to_custom_raw_response_wrapper" if binary else "to_raw_response_wrapper") if sync else ("async_to_custom_raw_response_wrapper" if binary else "async_to_raw_response_wrapper") %}
+{% set custom = "BinaryAPIResponse" if sync else "AsyncBinaryAPIResponse" %}
+{% else %}
+{% set function = ("to_custom_streamed_response_wrapper" if binary else "to_streamed_response_wrapper") if sync else ("async_to_custom_streamed_response_wrapper" if binary else "async_to_streamed_response_wrapper") %}
+{% set custom = "StreamedBinaryAPIResponse" if sync else "AsyncStreamedBinaryAPIResponse" %}
+{% endif %}
+{% if m.deprecated %}
+        self.{{ m.name }} = (  # pyright: ignore[reportDeprecated]
+            {{ function }}(
+                {{ owner }}.{{ m.name }},  # pyright: ignore[reportDeprecated],
+{% if binary %}
+                {{ custom }},
+{% endif %}
+            )
+        )
+{% else %}
+{# An async method that pages returns its paginator, which is awaitable, and pyright matches no overload of one with overloads to the awaitable function the wrapper takes. #}
+        self.{{ m.name }} = {{ function }}(
+            {{ owner }}.{{ m.name }},{% if not sync and m.page and m.required_args %}  # pyright: ignore[reportArgumentType]{% endif %}
+
+{% if binary %}
+            {{ custom }},
+{% endif %}
+        )
+{% endif %}
+{%- endmacro %}
+
+{% macro alias(a) -%}
+{% if a.own_deprecation %}{{ a.name }} = typing_extensions.deprecated({{ a.own_deprecation }})({{ a.to }}){% else %}{{ a.name }} = {{ a.to }}{% endif %}
+{%- endmacro %}
+
+{% macro unwrap(w, client, project, extra) %}
+{# A webhook method parses a payload into its event type, verifying its signature first where the config names the client option that holds the signing key. It is sync in both classes, as it sends no request. #}
+{% if w.deprecated %}
+    @typing_extensions.deprecated({{ w.deprecated }})
+{% endif %}
+{% if w.key %}
+    def {{ w.name }}(self, payload: str, headers: HeadersLike, *, key: str | bytes | None = None) -> {{ w.type }}:
+        """
+{% if w.doc %}
+{{ w.doc }}
+
+{% endif %}
+        Verifies that a webhook payload was signed with the webhook key, then parses it.
+
+        Args:
+          payload: The body of the webhook request, exactly as received
+
+          headers: The headers of the webhook request
+
+          key: The signing key, which defaults to the client's `{{ w.key }}`
+        """
+        try:
+            import standardwebhooks
+        except ImportError as exc:
+            raise {{ client }}Error("You need to install `{{ project }}[{{ extra }}]` to use this method") from exc
+
+        if key is None:
+            key = self._client.{{ w.key }}
+            if key is None:
+                raise ValueError(
+                    "Cannot verify a webhook without a key on either the client's {{ w.key }} or passed in as an argument"
+                )
+
+        if isinstance(headers, Mapping):
+            received = {
+                str(name).lower(): value
+                for name, value in cast(Mapping[str, object], headers).items()
+                if isinstance(value, str)
+            }
+        else:
+            received = {
+                name: value
+                for name in ("webhook-id", "webhook-timestamp", "webhook-signature")
+                if (value := headers.get(name)) is not None
+            }
+
+{% if w.utf8 %}
+        standardwebhooks.Webhook(key.encode("utf-8") if isinstance(key, str) else key).verify(payload, received)
+{% else %}
+        standardwebhooks.Webhook(key).verify(payload, received)
+{% endif %}
+
+        return cast({{ w.type }}, construct_type(type_={{ w.type }}, value=json.loads(payload)))
+{% else %}
+    def {{ w.name }}(self, payload: str) -> {{ w.type }}:
+        """
+{% if w.doc %}
+{{ w.doc }}
+
+{% endif %}
+        Parses a webhook payload without verifying its signature.
+
+        Args:
+          payload: The body of the webhook request
+        """
+        return cast({{ w.type }}, construct_type(type_={{ w.type }}, value=json.loads(payload)))
+{% endif %}
+{% endmacro %}
+
+{% macro send(helper, sync, root) %}
+{# A helper of a websocket connection sends one client event, with the fields the call gives. #}
+    {{ "def" if sync else "async def" }} {{ helper.name }}(
+        self,
+{% if helper.signature %}
+        *,
+{% endif %}
+{% for line in helper.signature %}
+        {{ line }}
+{% endfor %}
+    ) -> None:
+        """Send the {{ helper.value }} event.{% if helper.doc %} {{ helper.doc }}{% endif %}"""
+{% if helper.fields %}
+        fields = {
+{% for api, name in helper.fields %}
+            {{ api | tojson }}: {{ name }},
+{% endfor %}
+        }
+        event: Dict[str, object] = {{ "{" }}{{ helper.discriminator | tojson }}: {{ helper.value }}, **{key: value for key, value in fields.items() if is_given(value)}}
+{% else %}
+        event: Dict[str, object] = {{ "{" }}{{ helper.discriminator | tojson }}: {{ helper.value }}}
+{% endif %}
+        {{ "" if sync else "await " }}{{ "self" if root else "self._connection" }}.send(event)
+{% endmacro %}
+
+{% macro connect(s, sync) %}
+{# A websocket method returns its connection, which opens when it is entered as a context manager. #}
+{% set prefix = "" if sync else "Async" %}
+    def {{ s.name }}(
+        self,
+        *,
+{% for line in s.signature %}
+        {{ line }}
+{% endfor %}
+        extra_query: Query | None = None,
+        extra_headers: Headers | None = None,
+        on_reconnecting: {{ "ReconnectingHandler" if sync else "AsyncReconnectingHandler" }} | None = None,
+        max_retries: int = 5,
+        initial_delay: float = 0.5,
+        max_delay: float = 8.0,
+    ) -> {{ prefix }}{{ s.cls }}:
+        """
+{% if s.doc %}
+{{ s.doc }}
+
+{% endif %}
+        Returns a connection to use as a{{ "" if sync else "n async" }} context manager, which opens it.
+
+        Args:
+{% for doc in s.docs %}
+{{ doc }}
+
+{% endfor %}
+          extra_query: Add additional query parameters to the handshake
+
+          extra_headers: Send extra headers with the handshake, replacing any of the same name; a header given as
+              `omit` is not sent
+
+          on_reconnecting: Enables reconnecting after a recoverable close; called before each attempt, it may return
+              `{"abort": True}` to stop, or `extra_query` and `extra_headers` added to the last ones, replacing any
+              of the same name
+
+          max_retries: The most attempts to open the connection again
+
+          initial_delay: The seconds waited before the first attempt, doubled for each attempt after it
+
+          max_delay: The most seconds waited before an attempt
+        """
+{% if s.params %}
+        # The parameters class leaves out the parameters the call does not give.
+        query = transform(
+            {
+{% for name in s.query %}
+                "{{ name }}": {{ name }},
+{% endfor %}
+            },
+            {{ s.params }},
+        )
+{% endif %}
+        # Credentials replace the client's default headers, and the headers passed to the client replace both.
+        merged = merge_headers(self._client.default_headers, {{ s.auth_headers }}, self._client._custom_headers)
+        headers = {name: value for name, value in merged.items() if isinstance(value, str)}
+        return {{ prefix }}{{ s.cls }}(
+            url=self._client._prepare_url({% if s.path_args %}path_template({{ s.route | py }}, {% for arg in s.path_args %}{{ arg }}={{ arg }}{{ ", " if not loop.last }}{% endfor %}){% else %}{{ s.route | py }}{% endif %}),
+            query={
+                **self._client.default_query,
+{% if s.auth_query %}
+                **{{ s.auth_query }},
+{% endif %}
+{% if s.params %}
+                **query,
+{% endif %}
+                **(extra_query or {}),
+            },
+            headers=headers,
+            extra_headers=extra_headers or {},
+            querystring=self._client.qs,
+            event_type={{ s.server }},
+            client_event_type={{ s.client_event }},
+            discriminator={{ s.discriminator | py }},
+            auth={{ s.auth_flow }},
+            http_client=self._client._client,
+            status_error=self._client._make_status_error_from_response,
+            on_reconnecting=on_reconnecting,
+            max_retries=max_retries,
+            initial_delay=initial_delay,
+            max_delay=max_delay,
+        )
+{% endmacro %}

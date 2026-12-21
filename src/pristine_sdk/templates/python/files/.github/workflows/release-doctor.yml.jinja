@@ -1,0 +1,22 @@
+name: Release Doctor
+on:
+  pull_request:
+    branches:
+      - @{ release.branch | yaml }@
+  workflow_dispatch:
+
+jobs:
+  release_doctor:
+    name: release doctor
+    runs-on: ubuntu-latest
+    if: github.repository == '@{ repository }@' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || startsWith(github.head_ref, 'release-please') || github.head_ref == 'next')
+
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Check release environment
+        run: |
+          bash ./bin/check-release-environment
+@% if not release.oidc %@        env:
+          PYPI_TOKEN: ${{ @% if not env[:1].isdigit() %@secrets.@{ env }@_PYPI_TOKEN || @% endif %@secrets.PYPI_TOKEN }}
+@% endif %@

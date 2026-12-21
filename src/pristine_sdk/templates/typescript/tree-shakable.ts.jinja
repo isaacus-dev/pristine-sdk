@@ -1,0 +1,52 @@
+{{ header }}
+import { Base{{ client }}, type ClientOptions } from './base-client';
+import type { APIResource } from './core/resource';
+
+/**
+ * The resource classes a client is made with, by the name each is reached under.
+ */
+export type Resources = Record<string, new (client: Base{{ client }}) => APIResource>;
+
+/**
+ * A client without resources, to which `withResources` adds only those provided, so that a bundler leaves the others out.
+ */
+export class TreeShakable{{ client }} extends Base{{ client }} {
+  #resources: Resources = {};
+
+  /**
+   * Adds the resources provided to the client, each under its name, and returns the client.
+   */
+  withResources<const R extends Resources>(resources: R): this & { [Name in keyof R]: InstanceType<R[Name]> } {
+    const fields = this as unknown as Record<string, APIResource>;
+
+    for (const [name, Resource] of Object.entries(resources)) {
+      fields[name] = new Resource(this);
+    }
+
+    this.#resources = { ...this.#resources, ...resources };
+
+    return this as this & { [Name in keyof R]: InstanceType<R[Name]> };
+  }
+
+  /**
+   * Returns a copy of the client with the options provided changed, which has the resources this client was given.
+   */
+  override withOptions(options: Partial<ClientOptions>): this {
+    return super.withOptions(options).withResources(this.#resources);
+  }
+}
+
+/**
+ * Returns a client without resources, to which `withResources` adds only those a program uses.
+ *
+ * @example
+ * ```ts
+ * import { createClient } from '{{ package }}/tree-shakable';
+ * import { {{ example_cls }} } from '{{ package }}/resources/{{ example_module }}';
+ *
+ * const client = createClient().withResources({ {{ example_field }}: {{ example_cls }} });
+ * ```
+ */
+export function createClient(options?: ClientOptions): TreeShakable{{ client }} {
+  return new TreeShakable{{ client }}(options);
+}

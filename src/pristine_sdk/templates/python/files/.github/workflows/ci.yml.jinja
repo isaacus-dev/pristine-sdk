@@ -1,0 +1,120 @@
+name: CI
+on:
+  push:
+    branches:
+      - '**'
+      - '!generated'
+  pull_request:
+
+jobs:
+  lint:
+    timeout-minutes: 10
+    name: lint
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.fork
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+@% if use_uv %@      - name: Install uv
+        run: |
+          curl -LsSf https://astral.sh/uv/0.10.12/install.sh | sh
+          echo "$HOME/.local/bin" >> $GITHUB_PATH
+@% else %@      - name: Install Rye
+        run: |
+          curl -sSf https://rye.astral.sh/get | bash
+          echo "$HOME/.rye/shims" >> $GITHUB_PATH
+        env:
+          RYE_VERSION: '0.44.0'
+          RYE_INSTALL_OPTION: '--yes'
+@% endif %@
+      - name: Install dependencies
+        run: @% if use_uv %@uv sync --all-extras@% else %@rye sync --all-features@% endif %@
+
+      - name: Run lints
+        run: ./scripts/lint
+
+  build:
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.fork
+    timeout-minutes: 10
+    name: build
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+@% if use_uv %@      - name: Install uv
+        run: |
+          curl -LsSf https://astral.sh/uv/0.10.12/install.sh | sh
+          echo "$HOME/.local/bin" >> $GITHUB_PATH
+@% else %@      - name: Install Rye
+        run: |
+          curl -sSf https://rye.astral.sh/get | bash
+          echo "$HOME/.rye/shims" >> $GITHUB_PATH
+        env:
+          RYE_VERSION: '0.44.0'
+          RYE_INSTALL_OPTION: '--yes'
+@% endif %@
+      - name: Install dependencies
+        run: @% if use_uv %@uv sync --all-extras@% else %@rye sync --all-features@% endif %@
+
+      - name: Run build
+        run: @% if use_uv %@uv build@% else %@rye build@% endif %@
+
+  test:
+    timeout-minutes: 10
+    name: test
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.fork
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+@% if use_uv %@      - name: Install uv
+        run: |
+          curl -LsSf https://astral.sh/uv/0.10.12/install.sh | sh
+          echo "$HOME/.local/bin" >> $GITHUB_PATH
+@% else %@      - name: Install Rye
+        run: |
+          curl -sSf https://rye.astral.sh/get | bash
+          echo "$HOME/.rye/shims" >> $GITHUB_PATH
+        env:
+          RYE_VERSION: '0.44.0'
+          RYE_INSTALL_OPTION: '--yes'
+@% endif %@
+      - name: Bootstrap
+        run: ./scripts/bootstrap
+
+      - name: Run tests
+        run: ./scripts/test
+@% if release.breaking %@
+  breaking-changes:
+    timeout-minutes: 10
+    name: detect breaking changes
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.fork
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+
+@% if use_uv %@      - name: Install uv
+        run: |
+          curl -LsSf https://astral.sh/uv/0.10.12/install.sh | sh
+          echo "$HOME/.local/bin" >> $GITHUB_PATH
+@% else %@      - name: Install Rye
+        run: |
+          curl -sSf https://rye.astral.sh/get | bash
+          echo "$HOME/.rye/shims" >> $GITHUB_PATH
+        env:
+          RYE_VERSION: '0.44.0'
+          RYE_INSTALL_OPTION: '--yes'
+@% endif %@
+      - name: Bootstrap
+        run: ./scripts/bootstrap
+
+      # The API tests on the release branch call every method as that branch does, so they fail to type-check against a change that breaks it.
+      - name: Check the released API tests against this version
+        run: |
+          git checkout @{ ("origin/" ~ release.branch) | sh }@ -- tests/api_resources
+          @{ run }@pyright tests/api_resources
+@% endif %@

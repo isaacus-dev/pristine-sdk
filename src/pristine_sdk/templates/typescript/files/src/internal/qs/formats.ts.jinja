@@ -1,0 +1,14 @@
+// File generated from our OpenAPI spec by Pristine SDK. See CONTRIBUTING.md for details.
+
+/** How a query writes a space: `RFC1738` as `+`, `RFC3986` as `%20`. */
+export type Format = 'RFC1738' | 'RFC3986';
+
+export const RFC1738 = 'RFC1738';
+export const RFC3986 = 'RFC3986';
+export const default_format: Format = RFC3986;
+
+/** Turns an encoded key or value into the format's text. */
+export const formatters: Record<Format, (text: PropertyKey) => string> = {
+  RFC1738: (text) => String(text).replace(/%20/g, '+'),
+  RFC3986: (text) => String(text),
+};

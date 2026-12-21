@@ -1,0 +1,46 @@
+{{ header }}
+{% if modules %}
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+{% for module, cls in modules %}
+    from {{ module }} import (
+        {{ cls }}Resource,
+        Async{{ cls }}Resource,
+        {{ cls }}ResourceWithRawResponse,
+        Async{{ cls }}ResourceWithRawResponse,
+        {{ cls }}ResourceWithStreamingResponse,
+        Async{{ cls }}ResourceWithStreamingResponse,
+    )
+{% endfor %}
+
+else:
+    # A resource's module is imported when one of its names is first used, so that using one resource does not import the others.
+    _MODULES = {
+        f"{prefix}{name}Resource{suffix}": module
+        for name, module in [{% for module, cls in modules %}("{{ cls }}", "{{ module }}"){{ ", " if not loop.last }}{% endfor %}]
+        for prefix in ("", "Async")
+        for suffix in ("", "WithRawResponse", "WithStreamingResponse")
+    }
+
+    def __getattr__(name: str) -> object:
+        if name not in _MODULES:
+            raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+        import importlib
+
+        value = getattr(importlib.import_module(_MODULES[name], __name__), name)
+        globals()[name] = value
+        return value
+{% endif %}
+
+__all__ = [
+{% for module, cls in modules %}
+    "{{ cls }}Resource",
+    "Async{{ cls }}Resource",
+    "{{ cls }}ResourceWithRawResponse",
+    "Async{{ cls }}ResourceWithRawResponse",
+    "{{ cls }}ResourceWithStreamingResponse",
+    "Async{{ cls }}ResourceWithStreamingResponse",
+{% endfor %}
+]

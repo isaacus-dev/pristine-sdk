@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+
+set -e
+
+cd "$(dirname "$0")/.."
+
+if [ -f "Brewfile" ] && [ "$(uname -s)" = "Darwin" ] && [ "${SKIP_BREW:-}" != "1" ] && [ -t 0 ]; then
+  brew bundle check >/dev/null 2>&1 || {
+    echo -n "==> Install Homebrew dependencies? (y/N): "
+    read -r response
+    case "$response" in
+      [yY][eE][sS]|[yY])
+        brew bundle
+        ;;
+      *)
+        ;;
+    esac
+    echo
+  }
+fi
+
+echo "==> Installing Node dependencies…"
+
+@% if pnpm %@# pnpm installs from the lock where the repository has one; the SDK is produced without one.
+if [ -f pnpm-lock.yaml ]; then
+  pnpm install --frozen-lockfile "$@"
+else
+  pnpm install --no-frozen-lockfile "$@"
+fi
+@% else %@PACKAGE_MANAGER=$(command -v yarn >/dev/null 2>&1 && echo "yarn" || echo "npm")
+
+$PACKAGE_MANAGER install "$@"
+@% endif %@

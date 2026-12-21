@@ -1,0 +1,942 @@
+{% import "macros.jinja" as macros %}
+{{ header }}
+from __future__ import annotations
+
+import os
+import base64
+from typing import TYPE_CHECKING, Any, Dict, Type, Union, Mapping, Iterable, Optional, cast
+from typing_extensions import Self, Literal, override
+
+import typing_extensions
+import httpx
+
+from . import _exceptions
+from ._qs import {% if "_encode(" in (auth_headers or "") %}Querystring, _encode{% else %}Querystring{% endif %}
+
+from ._types import (
+    Body,
+    Omit,
+    Query,
+    Headers,
+    Timeout,
+    NoneType,
+    NotGiven,
+    FileTypes,
+    Transport,
+    ProxiesTypes,
+    SequenceNotStr,
+    RequestOptions,
+    omit,
+    not_given,
+)
+from ._utils import (
+    is_given,
+    path_template,
+    extract_files,
+    is_mapping_t,
+    maybe_transform,
+    strip_not_given,
+    get_async_library,
+    maybe_coerce_float,
+    maybe_coerce_boolean,
+    maybe_coerce_integer,
+    async_maybe_transform,
+)
+from ._files import read_file_content, deepcopy_with_paths, async_read_file_content
+from ._response import BinaryAPIResponse, AsyncBinaryAPIResponse, StreamedBinaryAPIResponse, AsyncStreamedBinaryAPIResponse, to_raw_response_wrapper, to_streamed_response_wrapper, async_to_raw_response_wrapper, to_custom_raw_response_wrapper, async_to_streamed_response_wrapper, to_custom_streamed_response_wrapper, async_to_custom_raw_response_wrapper, async_to_custom_streamed_response_wrapper
+from ._constants import DEFAULT_TIMEOUT
+{% if auth_flows %}
+from ._auth import ClientCredentialsAuth
+{% endif %}
+{% for line in imports %}
+{{ line }}
+{% endfor %}
+{% if pages %}
+from .pagination import {% for page in pages %}Sync{{ page }}, Async{{ page }}{{ ", " if not loop.last }}{% endfor %}
+
+{% endif %}
+{% if wrappers %}
+from ._wrappers import {{ wrappers | join(", ") }}
+{% endif %}
+{% for module in modules %}
+from .types import {{ module }}
+{% endfor %}
+from ._compat import cached_property
+from ._version import __version__
+from ._streaming import Stream as Stream, AsyncStream as AsyncStream
+from ._exceptions import {{ client }}Error, APIStatusError
+from ._base_client import (
+    DEFAULT_MAX_RETRIES,
+    SyncAPIClient,
+    AsyncAPIClient,
+    AsyncPaginator,
+{% if methods | selectattr("header_text") | list %}
+    header_text,
+{% endif %}
+    make_request_options,
+)
+
+{% if resources %}
+if TYPE_CHECKING:
+    from .resources import {{ resources | map(attribute="name") | join(", ") }}
+{% for resource in resources %}
+    from {{ resource.module }} import {{ resource.cls }}Resource, Async{{ resource.cls }}Resource
+{% endfor %}
+{% endif %}
+
+{% if environments | length > 1 %}
+__all__ = [
+    "ENVIRONMENTS",
+    "Timeout",
+    "Transport",
+    "ProxiesTypes",
+    "RequestOptions",
+    "{{ client }}",
+    "Async{{ client }}",
+    "Client",
+    "AsyncClient",
+]
+
+ENVIRONMENTS: Dict[str, str] = {
+{% for name, url in environments.items() %}
+    {{ name | py }}: {{ url | py }},
+{% endfor %}
+}
+{% else %}
+__all__ = ["Timeout", "Transport", "ProxiesTypes", "RequestOptions", "{{ client }}", "Async{{ client }}", "Client", "AsyncClient"]
+{% endif %}
+
+
+class {{ client }}(SyncAPIClient):
+{% if options %}
+    # client options
+{% for opt in options %}
+    {{ opt.name }}: {{ opt.annotation }}
+{% endfor %}
+{% endif %}
+{% if environments | length > 1 %}
+
+    _environment: Literal[{{ environments | map("tojson") | join(", ") }}] | NotGiven
+{% endif %}
+{% if base_url_chosen %}
+
+    # Whether the environment and the options that fill it chose the base URL, which `copy` then chooses again.
+    _base_url_chosen: bool
+{% endif %}
+
+    def __init__(
+        self,
+        *,
+{% for opt in options %}
+        {{ opt.name }}: {{ opt.type }} | None = None,
+{% endfor %}
+{% if environments | length > 1 %}
+        environment: Literal[{{ environments | map("tojson") | join(", ") }}] | NotGiven = not_given,
+        base_url: str | httpx.URL | None | NotGiven = not_given,
+{% else %}
+        base_url: str | httpx.URL | None = None,
+{% endif %}
+        timeout: float | Timeout | None | NotGiven = not_given,
+        max_retries: int = DEFAULT_MAX_RETRIES,
+        default_headers: Mapping[str, str] | None = None,
+        default_query: Mapping[str, object] | None = None,
+        # Configure a custom httpx client.
+        # We provide a `DefaultHttpxClient` class that you can pass to retain the default values we use for `limits`, `timeout` & `follow_redirects`.
+        # See the [httpx documentation](https://www.python-httpx.org/api/#client) for more details.
+        http_client: httpx.Client | None = None,
+        # Enable or disable schema validation for data returned by the API.
+        # When enabled an error APIResponseValidationError is raised
+        # if the API responds with invalid data for the expected schema.
+        #
+        # This parameter may be removed or changed in the future.
+        # If you rely on this feature, please open a GitHub issue
+        # outlining your use-case to help us decide if it should be
+        # part of our public interface in the future.
+        _strict_response_validation: bool = False,
+    ) -> None:
+        """Construct a new synchronous {{ client }} client instance.
+{% if env_options | length == 1 %}
+
+        This automatically infers the `{{ env_options[0].name }}` argument from the `{{ env_options[0].env | doc }}` environment variable if it is not provided.
+{% elif env_options %}
+
+        This automatically infers the following arguments from their corresponding environment variables if they are not provided:
+{% for opt in env_options %}
+        - `{{ opt.name }}` from `{{ opt.env | doc }}`
+{% endfor %}
+{% endif %}
+        """
+{% for opt in options %}
+{% if opt.env %}
+        if {{ opt.name }} is None:
+            {{ opt.name }} = {{ opt.read_env }}
+{% endif %}
+{% if opt.default is not none %}
+        if {{ opt.name }} is None:
+            {{ opt.name }} = {{ opt.default }}
+{% endif %}
+{% if not opt.nullable and opt.default is none %}
+        if {{ opt.name }} is None:
+            raise {{ client }}Error(
+                {{ ("The " ~ opt.name ~ " client option must be set " ~ (("either by passing " ~ opt.name ~ " to the client or by setting the " ~ opt.env ~ " environment variable") if opt.env else ("by passing " ~ opt.name ~ " to the client"))) | py }}
+            )
+{% endif %}
+        self.{{ opt.name }} = {{ opt.name }}
+
+{% endfor %}
+{% if environments | length > 1 %}
+        self._environment = environment
+
+        base_url_env = os.environ.get("{{ env }}_BASE_URL")
+{% if base_url_chosen %}
+        self._base_url_chosen = (base_url is None or not is_given(base_url)) and (
+            is_given(environment) or base_url_env is None
+        )
+{% endif %}
+        if is_given(base_url) and base_url is not None:
+            # cast required because mypy doesn't understand the type narrowing
+            base_url = cast("str | httpx.URL", base_url)  # pyright: ignore[reportUnnecessaryCast]
+        elif is_given(environment):
+            if base_url_env and base_url is not None:
+                raise ValueError(
+                    "Ambiguous URL; The `{{ env }}_BASE_URL` env var and the `environment` argument are given. If you want to use the environment, you must pass base_url=None",
+                )
+
+            try:
+                base_url = ENVIRONMENTS[environment]{{ server_fill }}
+            except KeyError as exc:
+                raise ValueError(f"Unknown environment: {environment}") from exc
+        elif base_url_env is not None:
+            base_url = base_url_env
+        else:
+            self._environment = environment = {{ (environments | list)[0] | tojson }}
+
+            try:
+                base_url = ENVIRONMENTS[environment]{{ server_fill }}
+            except KeyError as exc:
+                raise ValueError(f"Unknown environment: {environment}") from exc
+{% else %}
+{% if base_url_chosen %}
+        self._base_url_chosen = base_url is None and os.environ.get("{{ env }}_BASE_URL") is None
+{% endif %}
+        if base_url is None:
+            base_url = os.environ.get("{{ env }}_BASE_URL")
+        if base_url is None:
+            base_url = f"{{ base_url }}"
+{% endif %}
+
+        custom_headers_env = os.environ.get("{{ env }}_CUSTOM_HEADERS")
+        if custom_headers_env is not None:
+            parsed: dict[str, str] = {}
+            for line in custom_headers_env.split("\n"):
+                colon = line.find(":")
+                if colon >= 0:
+                    parsed[line[:colon].strip()] = line[colon + 1 :].strip()
+            default_headers = {**parsed, **(default_headers if is_mapping_t(default_headers) else {})}
+
+        super().__init__(
+            version=__version__,
+            base_url=base_url,
+            max_retries=max_retries,
+            timeout=timeout,
+            http_client=http_client,
+            custom_headers=default_headers,
+            custom_query=default_query,
+            _strict_response_validation=_strict_response_validation,
+        )
+{% if idempotency_header %}
+
+        self._idempotency_header = {{ idempotency_header | py }}
+{% endif %}
+
+{% for resource in resources %}
+    @cached_property
+    def {{ resource.name }}(self) -> {{ resource.cls }}Resource:
+{% if resource.doc %}
+{{ resource.doc }}
+{% endif %}
+        from .resources.{{ resource.name }} import {{ resource.cls }}Resource
+
+        return {{ resource.cls }}Resource(self)
+
+{% endfor %}
+{% for m in methods %}
+{{ macros.define(m, true, on_client=true) }}
+{% endfor %}
+{% for a in aliases %}
+    {{ macros.alias(a) }}
+
+{% endfor %}
+    @cached_property
+    def with_raw_response(self) -> {{ client }}WithRawResponse:
+        return {{ client }}WithRawResponse(self)
+
+    @cached_property
+    def with_streaming_response(self) -> {{ client }}WithStreamedResponse:
+        return {{ client }}WithStreamedResponse(self)
+
+    @property
+    @override
+    def qs(self) -> Querystring:
+        return Querystring({{ querystring }})
+{% for scheme, attribute, ready, auth in auth_flows %}
+
+    @cached_property
+    def {{ attribute }}(self) -> httpx.Auth | None:
+{% if ready %}
+        if not ({{ ready }}):
+            return None
+{% endif %}
+        return {{ auth }}
+{% endfor %}
+{% if security_options %}
+{% if auth_headers %}
+
+    @property
+    @override
+    def auth_headers(self) -> dict[str, str]:
+        return self._auth_headers(None)
+
+    @override
+    def _auth_headers(self, security: list[str] | None) -> dict[str, str]:
+{{ auth_headers }}
+{% endif %}
+{% if auth_query %}
+
+    @override
+    def _auth_query(self, security: list[str] | None) -> dict[str, object]:
+        return {
+{% for name, value, scheme, present in auth_query %}
+            **({ {{ name | py }}: {{ value }}} if (security is None or {{ scheme | tojson }} in security){% if present %} and {{ present }}{% endif %} else {}),
+{% endfor %}
+        }
+{% endif %}
+{% if auth_flows %}
+
+    @override
+    def _custom_auth(self, security: list[str] | None) -> httpx.Auth | None:
+{% for scheme, attribute, ready, auth in auth_flows %}
+        if (security is None or {{ scheme | tojson }} in security) and self.{{ attribute }} is not None:
+            return self.{{ attribute }}
+{% endfor %}
+        return None
+{% endif %}
+{% else %}
+{% if auth_headers %}
+
+    @property
+    @override
+    def auth_headers(self) -> dict[str, str]:
+{{ auth_headers }}
+{% endif %}
+{% if auth_query %}
+
+    @property
+    @override
+    def default_query(self) -> dict[str, object]:
+        return {
+            **super().default_query,
+{% for name, value, scheme, present in auth_query %}
+{% if present %}
+            **({ {{ name | py }}: {{ value }}} if {{ present }} else {}),
+{% else %}
+            {{ name | py }}: {{ value }},
+{% endif %}
+{% endfor %}
+            **self._custom_query,
+        }
+{% endif %}
+{% if auth_flows %}
+
+    @property
+    @override
+    def custom_auth(self) -> httpx.Auth | None:
+{% for scheme, attribute, ready, auth in auth_flows %}
+        if self.{{ attribute }} is not None:
+            return self.{{ attribute }}
+{% endfor %}
+        return None
+{% endif %}
+{% endif %}
+
+    @override
+    def _added_default_headers(self) -> dict[str, str]:
+        return {
+{% if not omit_headers %}
+            "X-{{ client }}-Async": "false",
+{% endif %}
+{% for name, value in default_headers %}
+            {{ name | py }}: {{ value | py }},
+{% endfor %}
+{% for name, present, text in header_options %}
+{% if present %}
+            **({ {{ name | py }}: {{ text }}} if {{ present }} else {}),
+{% else %}
+            {{ name | py }}: {{ text }},
+{% endif %}
+{% endfor %}
+        }
+
+    def copy(
+        self,
+        *,
+{% for opt in options %}
+        {{ opt.name }}: {{ opt.type }} | None = None,
+{% endfor %}
+{% if environments | length > 1 %}
+        environment: Literal[{{ environments | map("tojson") | join(", ") }}] | None = None,
+{% endif %}
+        base_url: str | httpx.URL | None = None,
+        timeout: float | Timeout | None | NotGiven = not_given,
+        http_client: httpx.Client | None = None,
+        max_retries: int | NotGiven = not_given,
+        default_headers: Mapping[str, str] | None = None,
+        set_default_headers: Mapping[str, str] | None = None,
+        default_query: Mapping[str, object] | None = None,
+        set_default_query: Mapping[str, object] | None = None,
+        _extra_kwargs: Mapping[str, Any] = {},
+    ) -> Self:
+        """
+        Create a new client instance re-using the same options given to the current client with optional overriding.
+        """
+        if default_headers is not None and set_default_headers is not None:
+            raise ValueError("The `default_headers` and `set_default_headers` arguments are mutually exclusive")
+
+        if default_query is not None and set_default_query is not None:
+            raise ValueError("The `default_query` and `set_default_query` arguments are mutually exclusive")
+
+        headers = self._custom_headers
+        if default_headers is not None:
+            headers = {**headers, **default_headers}
+        elif set_default_headers is not None:
+            headers = set_default_headers
+
+        params = self._custom_query
+        if default_query is not None:
+            params = {**params, **default_query}
+        elif set_default_query is not None:
+            params = set_default_query
+
+        http_client = http_client or self._client
+        return self.__class__(
+{% for opt in options %}
+            {{ opt.name }}={{ opt.name }} if {{ opt.name }} is not None else self.{{ opt.name }},
+{% endfor %}
+{% if environments | length > 1 %}
+            environment=environment or self._environment,
+            base_url=base_url or (None if environment{{ " or self._base_url_chosen" if base_url_chosen }} else self.base_url),
+{% elif base_url_chosen %}
+            base_url=base_url or (None if self._base_url_chosen else self.base_url),
+{% else %}
+            base_url=base_url or self.base_url,
+{% endif %}
+            timeout=self.timeout if isinstance(timeout, NotGiven) else timeout,
+            http_client=http_client,
+            max_retries=max_retries if is_given(max_retries) else self.max_retries,
+            default_headers=headers,
+            default_query=params,
+            **_extra_kwargs,
+        )
+
+    # Alias for `copy` for nicer inline usage, e.g.
+    # client.with_options(timeout=10).foo.create(...)
+    with_options = copy
+
+    @override
+    def _make_status_error(
+        self,
+        err_msg: str,
+        *,
+        body: object,
+        response: httpx.Response,
+    ) -> APIStatusError:
+        if response.status_code == 400:
+            return _exceptions.BadRequestError(err_msg, response=response, body=body)
+
+        if response.status_code == 401:
+            return _exceptions.AuthenticationError(err_msg, response=response, body=body)
+
+        if response.status_code == 403:
+            return _exceptions.PermissionDeniedError(err_msg, response=response, body=body)
+
+        if response.status_code == 404:
+            return _exceptions.NotFoundError(err_msg, response=response, body=body)
+
+        if response.status_code == 409:
+            return _exceptions.ConflictError(err_msg, response=response, body=body)
+
+        if response.status_code == 422:
+            return _exceptions.UnprocessableEntityError(err_msg, response=response, body=body)
+
+        if response.status_code == 429:
+            return _exceptions.RateLimitError(err_msg, response=response, body=body)
+
+        if response.status_code >= 500:
+            return _exceptions.InternalServerError(err_msg, response=response, body=body)
+        return APIStatusError(err_msg, response=response, body=body)
+
+
+class Async{{ client }}(AsyncAPIClient):
+{% if options %}
+    # client options
+{% for opt in options %}
+    {{ opt.name }}: {{ opt.annotation }}
+{% endfor %}
+{% endif %}
+{% if environments | length > 1 %}
+
+    _environment: Literal[{{ environments | map("tojson") | join(", ") }}] | NotGiven
+{% endif %}
+{% if base_url_chosen %}
+
+    # Whether the environment and the options that fill it chose the base URL, which `copy` then chooses again.
+    _base_url_chosen: bool
+{% endif %}
+
+    def __init__(
+        self,
+        *,
+{% for opt in options %}
+        {{ opt.name }}: {{ opt.type }} | None = None,
+{% endfor %}
+{% if environments | length > 1 %}
+        environment: Literal[{{ environments | map("tojson") | join(", ") }}] | NotGiven = not_given,
+        base_url: str | httpx.URL | None | NotGiven = not_given,
+{% else %}
+        base_url: str | httpx.URL | None = None,
+{% endif %}
+        timeout: float | Timeout | None | NotGiven = not_given,
+        max_retries: int = DEFAULT_MAX_RETRIES,
+        default_headers: Mapping[str, str] | None = None,
+        default_query: Mapping[str, object] | None = None,
+        # Configure a custom httpx client.
+        # We provide a `DefaultAsyncHttpxClient` class that you can pass to retain the default values we use for `limits`, `timeout` & `follow_redirects`.
+        # See the [httpx documentation](https://www.python-httpx.org/api/#asyncclient) for more details.
+        http_client: httpx.AsyncClient | None = None,
+        # Enable or disable schema validation for data returned by the API.
+        # When enabled an error APIResponseValidationError is raised
+        # if the API responds with invalid data for the expected schema.
+        #
+        # This parameter may be removed or changed in the future.
+        # If you rely on this feature, please open a GitHub issue
+        # outlining your use-case to help us decide if it should be
+        # part of our public interface in the future.
+        _strict_response_validation: bool = False,
+    ) -> None:
+        """Construct a new async Async{{ client }} client instance.
+{% if env_options | length == 1 %}
+
+        This automatically infers the `{{ env_options[0].name }}` argument from the `{{ env_options[0].env | doc }}` environment variable if it is not provided.
+{% elif env_options %}
+
+        This automatically infers the following arguments from their corresponding environment variables if they are not provided:
+{% for opt in env_options %}
+        - `{{ opt.name }}` from `{{ opt.env | doc }}`
+{% endfor %}
+{% endif %}
+        """
+{% for opt in options %}
+{% if opt.env %}
+        if {{ opt.name }} is None:
+            {{ opt.name }} = {{ opt.read_env }}
+{% endif %}
+{% if opt.default is not none %}
+        if {{ opt.name }} is None:
+            {{ opt.name }} = {{ opt.default }}
+{% endif %}
+{% if not opt.nullable and opt.default is none %}
+        if {{ opt.name }} is None:
+            raise {{ client }}Error(
+                {{ ("The " ~ opt.name ~ " client option must be set " ~ (("either by passing " ~ opt.name ~ " to the client or by setting the " ~ opt.env ~ " environment variable") if opt.env else ("by passing " ~ opt.name ~ " to the client"))) | py }}
+            )
+{% endif %}
+        self.{{ opt.name }} = {{ opt.name }}
+
+{% endfor %}
+{% if environments | length > 1 %}
+        self._environment = environment
+
+        base_url_env = os.environ.get("{{ env }}_BASE_URL")
+{% if base_url_chosen %}
+        self._base_url_chosen = (base_url is None or not is_given(base_url)) and (
+            is_given(environment) or base_url_env is None
+        )
+{% endif %}
+        if is_given(base_url) and base_url is not None:
+            # cast required because mypy doesn't understand the type narrowing
+            base_url = cast("str | httpx.URL", base_url)  # pyright: ignore[reportUnnecessaryCast]
+        elif is_given(environment):
+            if base_url_env and base_url is not None:
+                raise ValueError(
+                    "Ambiguous URL; The `{{ env }}_BASE_URL` env var and the `environment` argument are given. If you want to use the environment, you must pass base_url=None",
+                )
+
+            try:
+                base_url = ENVIRONMENTS[environment]{{ server_fill }}
+            except KeyError as exc:
+                raise ValueError(f"Unknown environment: {environment}") from exc
+        elif base_url_env is not None:
+            base_url = base_url_env
+        else:
+            self._environment = environment = {{ (environments | list)[0] | tojson }}
+
+            try:
+                base_url = ENVIRONMENTS[environment]{{ server_fill }}
+            except KeyError as exc:
+                raise ValueError(f"Unknown environment: {environment}") from exc
+{% else %}
+{% if base_url_chosen %}
+        self._base_url_chosen = base_url is None and os.environ.get("{{ env }}_BASE_URL") is None
+{% endif %}
+        if base_url is None:
+            base_url = os.environ.get("{{ env }}_BASE_URL")
+        if base_url is None:
+            base_url = f"{{ base_url }}"
+{% endif %}
+
+        custom_headers_env = os.environ.get("{{ env }}_CUSTOM_HEADERS")
+        if custom_headers_env is not None:
+            parsed: dict[str, str] = {}
+            for line in custom_headers_env.split("\n"):
+                colon = line.find(":")
+                if colon >= 0:
+                    parsed[line[:colon].strip()] = line[colon + 1 :].strip()
+            default_headers = {**parsed, **(default_headers if is_mapping_t(default_headers) else {})}
+
+        super().__init__(
+            version=__version__,
+            base_url=base_url,
+            max_retries=max_retries,
+            timeout=timeout,
+            http_client=http_client,
+            custom_headers=default_headers,
+            custom_query=default_query,
+            _strict_response_validation=_strict_response_validation,
+        )
+{% if idempotency_header %}
+
+        self._idempotency_header = {{ idempotency_header | py }}
+{% endif %}
+
+{% for resource in resources %}
+    @cached_property
+    def {{ resource.name }}(self) -> Async{{ resource.cls }}Resource:
+{% if resource.doc %}
+{{ resource.doc }}
+{% endif %}
+        from .resources.{{ resource.name }} import Async{{ resource.cls }}Resource
+
+        return Async{{ resource.cls }}Resource(self)
+
+{% endfor %}
+{% for m in methods %}
+{{ macros.define(m, false, on_client=true) }}
+{% endfor %}
+{% for a in aliases %}
+    {{ macros.alias(a) }}
+
+{% endfor %}
+    @cached_property
+    def with_raw_response(self) -> Async{{ client }}WithRawResponse:
+        return Async{{ client }}WithRawResponse(self)
+
+    @cached_property
+    def with_streaming_response(self) -> Async{{ client }}WithStreamedResponse:
+        return Async{{ client }}WithStreamedResponse(self)
+
+    @property
+    @override
+    def qs(self) -> Querystring:
+        return Querystring({{ querystring }})
+{% for scheme, attribute, ready, auth in auth_flows %}
+
+    @cached_property
+    def {{ attribute }}(self) -> httpx.Auth | None:
+{% if ready %}
+        if not ({{ ready }}):
+            return None
+{% endif %}
+        return {{ auth }}
+{% endfor %}
+{% if security_options %}
+{% if auth_headers %}
+
+    @property
+    @override
+    def auth_headers(self) -> dict[str, str]:
+        return self._auth_headers(None)
+
+    @override
+    def _auth_headers(self, security: list[str] | None) -> dict[str, str]:
+{{ auth_headers }}
+{% endif %}
+{% if auth_query %}
+
+    @override
+    def _auth_query(self, security: list[str] | None) -> dict[str, object]:
+        return {
+{% for name, value, scheme, present in auth_query %}
+            **({ {{ name | py }}: {{ value }}} if (security is None or {{ scheme | tojson }} in security){% if present %} and {{ present }}{% endif %} else {}),
+{% endfor %}
+        }
+{% endif %}
+{% if auth_flows %}
+
+    @override
+    def _custom_auth(self, security: list[str] | None) -> httpx.Auth | None:
+{% for scheme, attribute, ready, auth in auth_flows %}
+        if (security is None or {{ scheme | tojson }} in security) and self.{{ attribute }} is not None:
+            return self.{{ attribute }}
+{% endfor %}
+        return None
+{% endif %}
+{% else %}
+{% if auth_headers %}
+
+    @property
+    @override
+    def auth_headers(self) -> dict[str, str]:
+{{ auth_headers }}
+{% endif %}
+{% if auth_query %}
+
+    @property
+    @override
+    def default_query(self) -> dict[str, object]:
+        return {
+            **super().default_query,
+{% for name, value, scheme, present in auth_query %}
+{% if present %}
+            **({ {{ name | py }}: {{ value }}} if {{ present }} else {}),
+{% else %}
+            {{ name | py }}: {{ value }},
+{% endif %}
+{% endfor %}
+            **self._custom_query,
+        }
+{% endif %}
+{% if auth_flows %}
+
+    @property
+    @override
+    def custom_auth(self) -> httpx.Auth | None:
+{% for scheme, attribute, ready, auth in auth_flows %}
+        if self.{{ attribute }} is not None:
+            return self.{{ attribute }}
+{% endfor %}
+        return None
+{% endif %}
+{% endif %}
+
+    @override
+    def _added_default_headers(self) -> dict[str, str]:
+        return {
+{% if not omit_headers %}
+            "X-{{ client }}-Async": f"async:{get_async_library()}",
+{% endif %}
+{% for name, value in default_headers %}
+            {{ name | py }}: {{ value | py }},
+{% endfor %}
+{% for name, present, text in header_options %}
+{% if present %}
+            **({ {{ name | py }}: {{ text }}} if {{ present }} else {}),
+{% else %}
+            {{ name | py }}: {{ text }},
+{% endif %}
+{% endfor %}
+        }
+
+    def copy(
+        self,
+        *,
+{% for opt in options %}
+        {{ opt.name }}: {{ opt.type }} | None = None,
+{% endfor %}
+{% if environments | length > 1 %}
+        environment: Literal[{{ environments | map("tojson") | join(", ") }}] | None = None,
+{% endif %}
+        base_url: str | httpx.URL | None = None,
+        timeout: float | Timeout | None | NotGiven = not_given,
+        http_client: httpx.AsyncClient | None = None,
+        max_retries: int | NotGiven = not_given,
+        default_headers: Mapping[str, str] | None = None,
+        set_default_headers: Mapping[str, str] | None = None,
+        default_query: Mapping[str, object] | None = None,
+        set_default_query: Mapping[str, object] | None = None,
+        _extra_kwargs: Mapping[str, Any] = {},
+    ) -> Self:
+        """
+        Create a new client instance re-using the same options given to the current client with optional overriding.
+        """
+        if default_headers is not None and set_default_headers is not None:
+            raise ValueError("The `default_headers` and `set_default_headers` arguments are mutually exclusive")
+
+        if default_query is not None and set_default_query is not None:
+            raise ValueError("The `default_query` and `set_default_query` arguments are mutually exclusive")
+
+        headers = self._custom_headers
+        if default_headers is not None:
+            headers = {**headers, **default_headers}
+        elif set_default_headers is not None:
+            headers = set_default_headers
+
+        params = self._custom_query
+        if default_query is not None:
+            params = {**params, **default_query}
+        elif set_default_query is not None:
+            params = set_default_query
+
+        http_client = http_client or self._client
+        return self.__class__(
+{% for opt in options %}
+            {{ opt.name }}={{ opt.name }} if {{ opt.name }} is not None else self.{{ opt.name }},
+{% endfor %}
+{% if environments | length > 1 %}
+            environment=environment or self._environment,
+            base_url=base_url or (None if environment{{ " or self._base_url_chosen" if base_url_chosen }} else self.base_url),
+{% elif base_url_chosen %}
+            base_url=base_url or (None if self._base_url_chosen else self.base_url),
+{% else %}
+            base_url=base_url or self.base_url,
+{% endif %}
+            timeout=self.timeout if isinstance(timeout, NotGiven) else timeout,
+            http_client=http_client,
+            max_retries=max_retries if is_given(max_retries) else self.max_retries,
+            default_headers=headers,
+            default_query=params,
+            **_extra_kwargs,
+        )
+
+    # Alias for `copy` for nicer inline usage, e.g.
+    # client.with_options(timeout=10).foo.create(...)
+    with_options = copy
+
+    @override
+    def _make_status_error(
+        self,
+        err_msg: str,
+        *,
+        body: object,
+        response: httpx.Response,
+    ) -> APIStatusError:
+        if response.status_code == 400:
+            return _exceptions.BadRequestError(err_msg, response=response, body=body)
+
+        if response.status_code == 401:
+            return _exceptions.AuthenticationError(err_msg, response=response, body=body)
+
+        if response.status_code == 403:
+            return _exceptions.PermissionDeniedError(err_msg, response=response, body=body)
+
+        if response.status_code == 404:
+            return _exceptions.NotFoundError(err_msg, response=response, body=body)
+
+        if response.status_code == 409:
+            return _exceptions.ConflictError(err_msg, response=response, body=body)
+
+        if response.status_code == 422:
+            return _exceptions.UnprocessableEntityError(err_msg, response=response, body=body)
+
+        if response.status_code == 429:
+            return _exceptions.RateLimitError(err_msg, response=response, body=body)
+
+        if response.status_code >= 500:
+            return _exceptions.InternalServerError(err_msg, response=response, body=body)
+        return APIStatusError(err_msg, response=response, body=body)
+
+
+class {{ client }}WithRawResponse:
+    _client: {{ client }}
+
+    def __init__(self, client: {{ client }}) -> None:
+        self._client = client
+{% for m in methods + aliases %}
+
+{{ macros.wrapper(m, "client", "Raw", true) }}
+{% endfor %}
+
+{% for resource in resources %}
+
+    @cached_property
+    def {{ resource.name }}(self) -> {{ resource.name }}.{{ resource.cls }}ResourceWithRawResponse:
+{% if resource.doc %}
+{{ resource.doc }}
+{% endif %}
+        from .resources.{{ resource.name }} import {{ resource.cls }}ResourceWithRawResponse
+
+        return {{ resource.cls }}ResourceWithRawResponse(self._client.{{ resource.name }})
+{% endfor %}
+
+
+class Async{{ client }}WithRawResponse:
+    _client: Async{{ client }}
+
+    def __init__(self, client: Async{{ client }}) -> None:
+        self._client = client
+{% for m in methods + aliases %}
+
+{{ macros.wrapper(m, "client", "Raw", false) }}
+{% endfor %}
+
+{% for resource in resources %}
+
+    @cached_property
+    def {{ resource.name }}(self) -> {{ resource.name }}.Async{{ resource.cls }}ResourceWithRawResponse:
+{% if resource.doc %}
+{{ resource.doc }}
+{% endif %}
+        from .resources.{{ resource.name }} import Async{{ resource.cls }}ResourceWithRawResponse
+
+        return Async{{ resource.cls }}ResourceWithRawResponse(self._client.{{ resource.name }})
+{% endfor %}
+
+
+class {{ client }}WithStreamedResponse:
+    _client: {{ client }}
+
+    def __init__(self, client: {{ client }}) -> None:
+        self._client = client
+{% for m in methods + aliases %}
+
+{{ macros.wrapper(m, "client", "Streaming", true) }}
+{% endfor %}
+
+{% for resource in resources %}
+
+    @cached_property
+    def {{ resource.name }}(self) -> {{ resource.name }}.{{ resource.cls }}ResourceWithStreamingResponse:
+{% if resource.doc %}
+{{ resource.doc }}
+{% endif %}
+        from .resources.{{ resource.name }} import {{ resource.cls }}ResourceWithStreamingResponse
+
+        return {{ resource.cls }}ResourceWithStreamingResponse(self._client.{{ resource.name }})
+{% endfor %}
+
+
+class Async{{ client }}WithStreamedResponse:
+    _client: Async{{ client }}
+
+    def __init__(self, client: Async{{ client }}) -> None:
+        self._client = client
+{% for m in methods + aliases %}
+
+{{ macros.wrapper(m, "client", "Streaming", false) }}
+{% endfor %}
+
+{% for resource in resources %}
+
+    @cached_property
+    def {{ resource.name }}(self) -> {{ resource.name }}.Async{{ resource.cls }}ResourceWithStreamingResponse:
+{% if resource.doc %}
+{{ resource.doc }}
+{% endif %}
+        from .resources.{{ resource.name }} import Async{{ resource.cls }}ResourceWithStreamingResponse
+
+        return Async{{ resource.cls }}ResourceWithStreamingResponse(self._client.{{ resource.name }})
+{% endfor %}
+
+
+Client = {{ client }}
+
+AsyncClient = Async{{ client }}

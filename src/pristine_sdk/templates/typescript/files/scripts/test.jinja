@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+
+set -e
+
+cd "$(dirname "$0")/.."
+@% if mock_tests %@
+
+# The API tests run against a mock server made from the OpenAPI spec, unless TEST_API_BASE_URL names a server already running.
+if [ -z "$TEST_API_BASE_URL" ]; then
+@% if upload_spec %@  # The mock server runs under npm, which starts it as a child, so stopping it stops every process beneath npm. It is stopped too where it starts too slowly for the script.
+  kill_tree() {
+    local child
+    for child in $(pgrep -P "$1"); do
+      kill_tree "$child"
+    done
+    kill "$1" 2>/dev/null || true
+  }
+
+  trap 'if [ -f .@{ mock }@.pid ]; then kill_tree "$(cat .@{ mock }@.pid)"; rm -f .@{ mock }@.pid; fi' EXIT
+  ./scripts/mock --daemon
+@% else %@  # The OpenAPI spec is not kept in this repository, so there is no mock server to run the API tests against.
+  echo "==> Skipping the API tests, as TEST_API_BASE_URL names no server to run them against"
+  set -- '--testPathIgnorePatterns=<rootDir>/scripts/' --testPathIgnorePatterns=tests/api-resources "$@"
+@% endif %@fi
+@% endif %@
+
+
+echo "==> Running tests"
+./node_modules/.bin/jest "$@"

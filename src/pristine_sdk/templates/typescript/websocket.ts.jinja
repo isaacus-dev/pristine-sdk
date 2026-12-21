@@ -1,0 +1,605 @@
+{{ header }}
+import { {{ client }}Error } from './error';
+import { encodeUTF8 } from '../internal/utils/bytes';
+
+/**
+ * The close codes after which a connection is opened again, when reconnecting is enabled.
+ */
+const RECONNECT_CODES = new Set([1001, 1005, 1006, 1011, 1012, 1013, 1015]);
+
+/**
+ * The most bytes of events held while a connection is opened again.
+ */
+const QUEUE_LIMIT = 1024 * 1024;
+
+/**
+ * The parts of a websocket the connection uses, which both the `ws` package and the global `WebSocket` have.
+ */
+interface Socket {
+  readonly readyState: number;
+  send(data: string): void;
+  close(code?: number, reason?: string): void;
+  addEventListener(type: string, listener: (event: { data?: unknown; code?: number; reason?: string }) => void): void;
+}
+
+type SocketClass = new (url: string, options?: { headers: Record<string, string> }) => Socket;
+
+/**
+ * A first-in, first-out queue whose `shift` does not move the items after the one it takes.
+ */
+class Queue<T> {
+  #items: T[] = [];
+  #start = 0;
+
+  push(item: T): void {
+    this.#items.push(item);
+  }
+
+  shift(): T | undefined {
+    if (this.#start === this.#items.length) {
+      return undefined;
+    }
+
+    const item = this.#items[this.#start++];
+
+    // What has been taken is dropped once it is most of the queue, so that each item is moved at most once on average.
+    if (this.#start * 2 > this.#items.length) {
+      this.#items.splice(0, this.#start);
+      this.#start = 0;
+    }
+
+    return item;
+  }
+
+  /**
+   * Empties the queue, and returns what it held.
+   */
+  clear(): T[] {
+    const items = this.#items.slice(this.#start);
+    this.#items = [];
+    this.#start = 0;
+
+    return items;
+  }
+}
+
+/**
+ * What a reconnection handler is told before each attempt to open the connection again.
+ */
+export interface ReconnectingEvent {
+  /**
+   * The number of this attempt, from 1.
+   */
+  attempt: number;
+
+  /**
+   * The most attempts that will be made.
+   */
+  maxAttempts: number;
+
+  /**
+   * The milliseconds waited before this attempt.
+   */
+  delay: number;
+
+  /**
+   * The close code that ended the connection.
+   */
+  closeCode: number;
+}
+
+/**
+ * What a reconnection handler may return: whether to stop reconnecting, and query parameters and headers added to those of the last connection, replacing any of the same name. Header names are matched without regard to case, and a header given as `null` is removed.
+ */
+export interface ReconnectingOverrides {
+  abort?: boolean;
+  extraQuery?: Record<string, unknown>;
+  extraHeaders?: Record<string, string | null>;
+}
+
+export type ReconnectingHandler = (
+  event: ReconnectingEvent,
+) => ReconnectingOverrides | void | Promise<ReconnectingOverrides | void>;
+
+export interface WebSocketOptions {
+  /**
+   * Add additional query parameters to the handshake.
+   */
+  extraQuery?: Record<string, unknown>;
+
+  /**
+   * Send extra headers with the handshake.
+   */
+  extraHeaders?: Record<string, string>;
+
+  /**
+   * Enables reconnecting after a recoverable close. It is called, and awaited, before each attempt, and may return `{ abort: true }` to stop, or `extraQuery` and `extraHeaders` that are added to the last ones, replacing any of the same name.
+   */
+  onReconnecting?: ReconnectingHandler;
+
+  /**
+   * The most attempts to open the connection again. Defaults to 5.
+   */
+  maxRetries?: number;
+
+  /**
+   * The milliseconds waited before the first attempt, doubled for each attempt after it. Defaults to 500.
+   */
+  initialDelay?: number;
+
+  /**
+   * The most milliseconds waited before an attempt. Defaults to 8000.
+   */
+  maxDelay?: number;
+}
+
+/**
+ * Builds the address and headers of a handshake from the query parameters and headers to add.
+ */
+export type Handshake = (
+  extraQuery: Record<string, unknown>,
+  extraHeaders: Record<string, string>,
+) => Promise<{ url: string; headers: Record<string, string> }>;
+
+/**
+ * The server events of a type, or every server event where none has that type.
+ */
+type EventOf<Event, Key extends string, Type extends string> =
+  [Extract<Event, Record<Key, Type>>] extends [never] ? Event : Extract<Event, Record<Key, Type>>;
+
+/**
+ * Returns the class that opens websockets in this runtime: the `ws` package in Node, which can send headers, and the global `WebSocket` elsewhere.
+ */
+async function socketClass(): Promise<{ Socket: SocketClass; headers: boolean }> {
+  const runtime = globalThis as {
+    process?: { versions?: { node?: string } };
+    Bun?: unknown;
+    Deno?: unknown;
+    WebSocket?: SocketClass;
+  };
+
+  if (runtime.process?.versions?.node != null && runtime.Bun == null && runtime.Deno == null) {
+    // The name is a variable so that bundlers for the browser do not try to include the package.
+    const name = 'ws';
+
+    try {
+      const module = (await import(/* webpackIgnore: true */ name)) as { WebSocket?: SocketClass; default?: SocketClass };
+      const found = module.WebSocket ?? module.default;
+
+      if (found != null) {
+        return { Socket: found, headers: true };
+      }
+    } catch {
+      // Fall back to the global class, if the runtime has one.
+    }
+
+    if (runtime.WebSocket == null) {
+      throw new {{ client }}Error('You need to install the `ws` package to use websocket methods');
+    }
+  }
+
+  if (runtime.WebSocket == null) {
+    throw new {{ client }}Error('This runtime has no `WebSocket`');
+  }
+
+  // Bun and Deno accept headers as an option, which browsers cannot send.
+  return { Socket: runtime.WebSocket, headers: runtime.Bun != null || runtime.Deno != null };
+}
+
+/**
+ * A websocket connection, which sends client events and receives server events.
+ */
+export class WebSocketConnection<ClientEvent, ServerEvent, Key extends string = 'type'> {
+  /**
+   * The address the connection opened, with its query parameters.
+   */
+  url = '';
+
+  #handshake: Handshake;
+  #discriminator: string;
+  #headerAuth: boolean;
+  #options: WebSocketOptions;
+  #query: Record<string, unknown>;
+  #headers: Record<string, string>;
+  #socket: Socket | undefined;
+  #queue: string[] = [];
+  #queued = 0;
+  #opening = false;
+  // Each `open` and `close` starts a new generation, so that an attempt to open begun before it does not carry on after it.
+  #generation = 0;
+  #received = new Queue<{ event: ServerEvent } | { error: Error }>();
+  #waiting = new Queue<{ resolve: (event: ServerEvent) => void; reject: (error: Error) => void }>();
+  #handlers = new Map<string, Array<(event: ServerEvent) => unknown>>();
+  #closed: { code: number; reason: string; cause?: Error } | undefined;
+
+  constructor(
+    handshake: Handshake,
+    { discriminator, headerAuth }: { discriminator: string; headerAuth: boolean },
+    options: WebSocketOptions = {},
+  ) {
+    this.#handshake = handshake;
+    this.#discriminator = discriminator;
+    this.#headerAuth = headerAuth;
+    this.#options = options;
+    this.#query = { ...options.extraQuery };
+    this.#headers = { ...options.extraHeaders };
+  }
+
+  /**
+   * Opens the connection. Events received before it was last closed are dropped, and an open that fails leaves the connection closed with that error.
+   */
+  async open(): Promise<this> {
+    if ((this.#opening || this.#socket != null) && this.#closed == null) {
+      throw new {{ client }}Error('The connection is already open');
+    }
+
+    const generation = ++this.#generation;
+    this.#closed = undefined;
+    this.#received.clear();
+    this.#opening = true;
+
+    try {
+      await this.#connect(generation);
+    } catch (error) {
+      // An open that a close or another open replaced leaves the connection's state to them.
+      if (generation === this.#generation) {
+        this.#closed = {
+          code: 1006,
+          reason: error instanceof Error ? error.message : String(error),
+          cause: error instanceof Error ? error : new Error(String(error)),
+        };
+        this.#finish();
+      }
+
+      throw error;
+    } finally {
+      if (generation === this.#generation) {
+        this.#opening = false;
+      }
+    }
+
+    return this;
+  }
+
+  async #connect(generation: number): Promise<void> {
+    const { Socket, headers: sendsHeaders } = await socketClass();
+    const { url, headers } = await this.#handshake(this.#query, this.#headers);
+
+    if (!sendsHeaders && this.#headerAuth) {
+      throw new {{ client }}Error('A browser cannot send the headers this API authenticates a websocket with');
+    }
+
+    const socket = sendsHeaders ? new Socket(url, { headers }) : new Socket(url);
+
+    await new Promise<void>((resolve, reject) => {
+      socket.addEventListener('open', () => resolve());
+      socket.addEventListener('error', () => reject(new {{ client }}Error(`Could not open a websocket to ${url}`)));
+      socket.addEventListener('close', (event) =>
+        reject(new {{ client }}Error(`The websocket closed while opening, with code ${event.code ?? 1006}`)),
+      );
+    });
+
+    // A close, or another open, called while the socket was opening ends it, rather than leaving it open with no one to close it.
+    if (this.#closed != null || generation !== this.#generation) {
+      socket.close();
+
+      throw new {{ client }}Error('The connection was closed while it was being opened');
+    }
+
+    this.url = url;
+    this.#socket = socket;
+    // A socket that is closing can still deliver events, which belong to the connection only while it is the current socket.
+    socket.addEventListener('message', (event) => {
+      if (socket === this.#socket) {
+        this.#receive(event.data);
+      }
+    });
+    socket.addEventListener('close', (event) => void this.#onClose(socket, event.code ?? 1006, event.reason ?? ''));
+
+    for (const data of this.#queue) {
+      socket.send(data);
+    }
+
+    this.#queue = [];
+    this.#queued = 0;
+  }
+
+  /**
+   * Sends a client event. While the connection is being opened again, the event is held and sent once it is open. As on any websocket, an event sent after the server closes the connection but before the close arrives can be lost.
+   */
+  send(event: ClientEvent): void {
+    const data = JSON.stringify(event);
+
+    if (this.#socket?.readyState === 1) {
+      this.#socket.send(data);
+
+      return;
+    }
+
+    if (this.#closed != null || this.#socket == null || this.#options.onReconnecting == null) {
+      throw new {{ client }}Error('The connection is not open');
+    }
+
+    const size = encodeUTF8(data).length;
+
+    if (this.#queued + size > QUEUE_LIMIT) {
+      throw new {{ client }}Error('The send queue is full while the connection is being opened again');
+    }
+
+    this.#queue.push(data);
+    this.#queued += size;
+  }
+
+  /**
+   * Waits for the next server event, which arrives here only while no handler is registered.
+   */
+  recv(): Promise<ServerEvent> {
+    const received = this.#received.shift();
+
+    if (received !== undefined) {
+      return 'error' in received ? Promise.reject(received.error) : Promise.resolve(received.event);
+    }
+
+    if (this.#closed != null) {
+      return Promise.reject(this.#closedError());
+    }
+
+    return new Promise((resolve, reject) => this.#waiting.push({ resolve, reject }));
+  }
+
+  /**
+   * Yields each server event until the connection closes, and raises the error that closed it, if one did.
+   */
+  async *[Symbol.asyncIterator](): AsyncIterator<ServerEvent> {
+    for (;;) {
+      const received = this.#received.shift();
+
+      if (received !== undefined) {
+        if ('error' in received) {
+          throw received.error;
+        }
+
+        yield received.event;
+
+        continue;
+      }
+
+      if (this.#closed != null) {
+        break;
+      }
+
+      // The wait ends with the next event, an error the server's events gave, or the close.
+      try {
+        yield await this.recv();
+      } catch (error) {
+        if (this.#closed == null) {
+          throw error;
+        }
+      }
+    }
+
+    if (this.#closed?.cause != null) {
+      throw this.#closedError();
+    }
+  }
+
+  /**
+   * Registers a handler of the server events of a type, or of every event for `*`. Once any handler is registered, server events go to the handlers rather than to `recv`. A handler that throws, or an async one that rejects, ends the connection with its error.
+   */
+  on<Type extends string>(
+    type: Type,
+    handler: (event: Type extends '*' ? ServerEvent : EventOf<ServerEvent, Key, Type>) => unknown,
+  ): this {
+    const handlers = this.#handlers.get(type) ?? [];
+    handlers.push(handler as (event: ServerEvent) => unknown);
+    this.#handlers.set(type, handlers);
+
+    return this;
+  }
+
+  /**
+   * Closes the connection, and stops any attempt to open it again.
+   */
+  close({ code = 1000, reason = '' }: { code?: number; reason?: string } = {}): void {
+    this.#end({ code, reason });
+  }
+
+  #receive(data: unknown): void {
+    let event: ServerEvent;
+
+    try {
+      event = JSON.parse(String(data)) as ServerEvent;
+    } catch {
+      const error = new {{ client }}Error(`The server sent an event that is not JSON: ${String(data).slice(0, 100)}`);
+
+      // With handlers, nothing waits for the event, so the connection ends with the error, which `recv` and iteration then raise.
+      if (this.#handlers.size > 0) {
+        this.#fail(1007, error);
+      } else {
+        this.#deliver({ error });
+      }
+
+      return;
+    }
+
+    if (this.#handlers.size === 0) {
+      this.#deliver({ event });
+
+      return;
+    }
+
+    const type = String((event as Record<string, unknown>)[this.#discriminator]);
+    const generation = this.#generation;
+
+    for (const handler of [...(this.#handlers.get(type) ?? []), ...(this.#handlers.get('*') ?? [])]) {
+      // A handler that closed or reopened the connection ends the event, which belongs to the connection it arrived on.
+      if (generation !== this.#generation || this.#closed != null) {
+        return;
+      }
+
+      const fail = (error: unknown) => {
+        // An async handler can reject after the connection it was called on has closed or been opened again, which its error then leaves alone.
+        if (generation === this.#generation && this.#closed == null) {
+          this.#fail(1011, error instanceof Error ? error : new {{ client }}Error(String(error)));
+        }
+      };
+
+      try {
+        const result = handler(event);
+
+        // An async handler that rejects ends the connection as one that throws does, whatever kind of promise it returns.
+        if (typeof (result as PromiseLike<unknown> | undefined)?.then === 'function') {
+          Promise.resolve(result).catch(fail);
+        }
+      } catch (error) {
+        fail(error);
+
+        return;
+      }
+    }
+  }
+
+  #deliver(received: { event: ServerEvent } | { error: Error }): void {
+    const waiter = this.#waiting.shift();
+
+    if (waiter == null) {
+      this.#received.push(received);
+    } else if ('error' in received) {
+      waiter.reject(received.error);
+    } else {
+      waiter.resolve(received.event);
+    }
+  }
+
+  /**
+   * Ends the connection because of an error, keeping the error as the reason it closed.
+   */
+  #fail(code: number, cause: Error): void {
+    // A browser closes only with code 1000 or a code from 3000, so the socket is closed without one.
+    this.#end({ code, reason: cause.message, cause }, true);
+  }
+
+  /**
+   * Closes the socket and ends the generation, so that the socket's own close event, which arrives later, and any attempt to open it again are ignored. A connection already closed keeps the code, reason, and error it closed with.
+   */
+  #end(closed: { code: number; reason: string; cause?: Error }, bare = false): void {
+    const socket = this.#socket;
+    this.#generation++;
+    this.#closed ??= closed;
+    this.#socket = undefined;
+    this.#opening = false;
+
+    if (bare) {
+      socket?.close();
+    } else {
+      socket?.close(closed.code, closed.reason);
+    }
+
+    this.#finish();
+  }
+
+  async #onClose(socket: Socket, code: number, reason: string): Promise<void> {
+    if (socket !== this.#socket || this.#closed != null) {
+      return;
+    }
+
+    const generation = this.#generation;
+    let cause: Error | undefined;
+
+    try {
+      if (this.#options.onReconnecting != null && RECONNECT_CODES.has(code) && (await this.#reconnect(code))) {
+        return;
+      }
+    } catch (error) {
+      // A reconnection handler that throws ends the connection with its error.
+      cause = error instanceof Error ? error : new {{ client }}Error(String(error));
+    }
+
+    // A close or an open called while the connection was being opened again decides its state instead.
+    if (generation !== this.#generation) {
+      return;
+    }
+
+    this.#closed = cause ? { code, reason, cause } : { code, reason };
+    this.#socket = undefined;
+    this.#finish();
+  }
+
+  async #reconnect(code: number): Promise<boolean> {
+    const maxRetries = this.#options.maxRetries ?? 5;
+    const generation = this.#generation;
+    const current = () => this.#closed == null && generation === this.#generation;
+
+    for (let attempt = 1; attempt <= maxRetries; attempt++) {
+      const base = (this.#options.initialDelay ?? 500) * 2 ** (attempt - 1);
+      const delay = Math.min(base, this.#options.maxDelay ?? 8000) * (1 - 0.25 * Math.random());
+
+      if (!current()) {
+        return false;
+      }
+
+      const overrides = await this.#options.onReconnecting!({ attempt, maxAttempts: maxRetries, delay, closeCode: code });
+
+      if (overrides?.abort || !current()) {
+        return false;
+      }
+
+      // A handler written in JavaScript is not type-checked, so a value its type does not allow is refused, before anything is changed.
+      for (const [name, value] of Object.entries(overrides?.extraHeaders ?? {})) {
+        if (value !== null && typeof value !== 'string') {
+          throw new {{ client }}Error(`The header ${name} has the value ${String(value)}, which is neither text nor null`);
+        }
+      }
+
+      Object.assign(this.#query, overrides?.extraQuery);
+      const names = new Map(Object.keys(this.#headers).map((name) => [name.toLowerCase(), name]));
+
+      for (const [name, value] of Object.entries(overrides?.extraHeaders ?? {})) {
+        const existing = names.get(name.toLowerCase());
+
+        if (existing !== undefined) {
+          delete this.#headers[existing];
+        }
+
+        if (value === null) {
+          names.delete(name.toLowerCase());
+        } else {
+          this.#headers[name] = value;
+          names.set(name.toLowerCase(), name);
+        }
+      }
+      await new Promise((resolve) => setTimeout(resolve, delay));
+
+      if (!current()) {
+        return false;
+      }
+
+      try {
+        await this.#connect(generation);
+
+        return true;
+      } catch {
+        // Try again after the next delay.
+      }
+    }
+
+    return false;
+  }
+
+  #closedError(): Error {
+    const cause = this.#closed?.cause;
+
+    return new {{ client }}Error(
+      `The connection closed with code ${this.#closed?.code ?? 1006}${cause ? `: ${cause.message}` : ''}`,
+    );
+  }
+
+  #finish(): void {
+    this.#queue = [];
+    this.#queued = 0;
+
+    for (const waiter of this.#waiting.clear()) {
+      waiter.reject(this.#closedError());
+    }
+  }
+}

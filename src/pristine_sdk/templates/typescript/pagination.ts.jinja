@@ -1,0 +1,393 @@
+{{ header }}
+import { {{ client }}Error } from './error';
+import { FinalRequestOptions } from '../internal/request-options';
+import { defaultParseResponse, type APIResponseProps } from '../internal/parse';
+import { type {{ client }} } from '../client';
+import { APIPromise } from './api-promise';
+import { maybeObj } from '../internal/utils/values';
+{% macro with_param(page, name, value, spread=none) -%}
+{% if page.dotted and "." in name -%}
+withPageParam(this.options.query, {{ name.split(".") | js }}, {{ value }})
+{%- else -%}
+{
+        ...{{ spread or "maybeObj(this.options." ~ page.location ~ ")" }},
+        {{ name | key }}: {{ value }},
+      }
+{%- endif %}
+{%- endmacro %}
+{% if pages | selectattr("dotted") | list %}
+
+/**
+ * Returns query parameters with a page's parameter set. A name with dots, such as `query_options.cursor`, sets a property of the object sent under the name before the first dot, as the SDK sends such parameters, unless the parameters have the whole name already or a value under that name that is not an object.
+ */
+function withPageParam(params: unknown, parts: string[], value: unknown): Record<string, unknown> {
+  const sent = maybeObj(params) as Record<string, unknown>;
+  const name = parts.join('.');
+  const nested = sent[parts[0]!];
+
+  if (parts.length === 1 || name in sent || (nested != null && (typeof nested !== 'object' || Array.isArray(nested)))) {
+    return { ...sent, [name]: value };
+  }
+
+  return { ...sent, [parts[0]!]: withPageParam(nested, parts.slice(1), value) };
+}
+{% endif %}
+
+export type PageRequestOptions = Pick<FinalRequestOptions, 'query' | 'headers' | 'body' | 'path' | 'method'>;
+
+export abstract class AbstractPage<Item> implements AsyncIterable<Item> {
+  #client: {{ client }};
+  protected options: FinalRequestOptions;
+
+  protected response: Response;
+  protected body: unknown;
+
+  constructor(client: {{ client }}, response: Response, body: unknown, options: FinalRequestOptions) {
+    this.#client = client;
+    this.options = options;
+    this.response = response;
+    this.body = body;
+  }
+{% if pages | selectattr("kind", "equalto", "cursor_url") | list %}
+
+  /**
+   * Returns the URL this page was requested from.
+   */
+  protected requestURL(): string {
+    return this.#client.buildURL(
+      this.options.path,
+      this.options.query as Record<string, unknown>,
+      this.options.defaultBaseURL,
+    );
+  }
+{% endif %}
+
+  abstract nextPageRequestOptions(): PageRequestOptions | null;
+
+  abstract getPaginatedItems(): Item[];
+
+  hasNextPage(): boolean {
+    const items = this.getPaginatedItems();
+    if (!items.length) return false;
+    return this.nextPageRequestOptions() != null;
+  }
+
+  async getNextPage(): Promise<this> {
+    const nextOptions = this.nextPageRequestOptions();
+    if (!nextOptions) {
+      throw new {{ client }}Error(
+        'No next page expected; please check `.hasNextPage()` before calling `.getNextPage()`.',
+      );
+    }
+
+    return await this.#client.requestAPIList(this.constructor as any, { ...this.options, ...nextOptions });
+  }
+
+  async *iterPages(): AsyncGenerator<this> {
+    let page: this = this;
+    yield page;
+    while (page.hasNextPage()) {
+      page = await page.getNextPage();
+      yield page;
+    }
+  }
+
+  async *[Symbol.asyncIterator](): AsyncGenerator<Item> {
+    for await (const page of this.iterPages()) {
+      for (const item of page.getPaginatedItems()) {
+        yield item;
+      }
+    }
+  }
+}
+
+/**
+ * This subclass of Promise will resolve to an instantiated Page once the request completes.
+ *
+ * It also implements AsyncIterable to allow auto-paginating iteration on an unawaited list call, eg:
+ *
+ *    for await (const item of client.items.list()) {
+ *      console.log(item)
+ *    }
+ */
+export class PagePromise<
+    PageClass extends AbstractPage<Item>,
+    Item = ReturnType<PageClass['getPaginatedItems']>[number],
+  >
+  extends APIPromise<PageClass>
+  implements AsyncIterable<Item>
+{
+  constructor(
+    client: {{ client }},
+    request: Promise<APIResponseProps>,
+    Page: new (...args: ConstructorParameters<typeof AbstractPage>) => PageClass,
+  ) {
+    super(
+      client,
+      request,
+      async (client, props) =>
+        new Page(client, props.response, await defaultParseResponse(client, props), props.options),
+    );
+  }
+
+  /**
+   * Allow auto-paginating iteration on an unawaited list call, eg:
+   *
+   *    for await (const item of client.items.list()) {
+   *      console.log(item)
+   *    }
+   */
+  async *[Symbol.asyncIterator](): AsyncGenerator<Item> {
+    const page = await this;
+    for await (const item of page) {
+      yield item;
+    }
+  }
+}
+{% if pages | selectattr("link") | list %}
+
+/**
+ * Returns the URL of the next page from a `Link` header, or the header itself where it is a bare URL.
+ */
+function nextLink(header: string | null): string | null {
+  if (!header) {
+    return null;
+  }
+
+  for (const [, url, params] of header.matchAll(/<([^>]*)>([^<]*)/g)) {
+    const rel = /;\s*rel\s*=\s*(?:"([^"]*)"|([^\s;,]+))/i.exec(params ?? '');
+    if (rel && (rel[1] ?? rel[2] ?? '').toLowerCase().split(/\s+/).includes('next')) {
+      return url ?? null;
+    }
+  }
+
+  return header.trimStart().startsWith('<') ? null : header;
+}
+{% endif %}
+{% if pages | selectattr("parses_int") | list %}
+
+/**
+ * Returns the number a header gives, or `null` where it is missing or not a number.
+ */
+function headerNumber(header: string | null): number | null {
+  if (header == null || !header.trim()) {
+    return null;
+  }
+
+  const value = Number(header);
+  return Number.isFinite(value) ? value : null;
+}
+{% endif %}
+{% if pages | selectattr("parses_bool") | list %}
+
+/**
+ * Returns whether a header says `true` or `false`, or `null` where it says neither.
+ */
+function headerFlag(header: string | null): boolean | null {
+  const flag = header?.trim().toLowerCase();
+  return flag === 'true' ? true : flag === 'false' ? false : null;
+}
+{% endif %}
+{% for page in pages %}
+
+export interface {{ page.cls }}Response<Item> {
+{% if page.top_level %}
+  items: Array<Item>;
+{% endif %}
+{% for name, field, type, default in page.fields %}
+{% if not loop.first %}
+
+{% endif %}
+  {{ name | key }}: {{ type }};
+{% endfor %}
+}
+{% if page.namespace %}
+
+export namespace {{ page.cls }}Response {
+{{ page.namespace }}
+}
+{% endif %}
+
+export interface {{ page.cls }}Params {
+{% for name, type in page.params %}
+{% if not loop.first %}
+
+{% endif %}
+  {{ name | key }}?: {{ type }};
+{% endfor %}
+}
+
+export class {{ page.cls }}<Item> extends AbstractPage<Item> implements {% if page.renamed %}Omit<{{ page.cls }}Response<Item>, {{ page.renamed | map("js") | join(" | ") }}>{% else %}{{ page.cls }}Response<Item>{% endif %} {
+{% if page.top_level %}
+  items: Array<Item>;
+{% endif %}
+{% for name, field, type, default in page.fields %}
+{% if not loop.first %}
+
+{% endif %}
+  {{ field | key }}: {{ type }};
+{% endfor %}
+{% if page.header_fields %}
+
+{% for private, type, _ in page.header_fields %}
+  #{{ private }}: {{ type }} | null;
+{% endfor %}
+{% endif %}
+
+  constructor(
+    client: {{ client }},
+    response: Response,
+    body: {% if page.top_level %}Array<Item>{% else %}{{ page.cls }}Response<Item>{% endif %},
+    options: FinalRequestOptions,
+  ) {
+    super(client, response, body, options);
+
+{% if page.top_level %}
+    this.items = Array.isArray(body) ? body : [];
+{% endif %}
+{% for name, field, type, default in page.fields %}
+    this{{ [field] | chain }} = body{{ [name] | chain(true) }}{{ (" || " ~ default) if default }};
+{% endfor %}
+{% for private, _, reader in page.header_fields %}
+    this.#{{ private }} = {{ reader }};
+{% endfor %}
+  }
+
+  getPaginatedItems(): Item[] {
+{% if page.top_level %}
+    return this.items ?? [];
+{% elif page.items_path | length == 1 %}
+    return this{{ page.items_path | chain }} ?? [];
+{% else %}
+    return ((this as any){{ page.items_path | chain }} as Item[] | undefined) ?? [];
+{% endif %}
+  }
+{% if page.continue_on_empty %}
+
+  override hasNextPage(): boolean {
+    return this.nextPageRequestOptions() != null;
+  }
+{% endif %}
+
+  nextPageRequestOptions(): PageRequestOptions | null {
+{% if "has_next" in page.reads %}
+    if ({{ page.reads.has_next }} === false) {
+      return null;
+    }
+
+{% endif %}
+{% set location = page.location %}
+{% if page.kind == "cursor" %}
+{% if page.names.previous_cursor_param and "previous_cursor" in page.reads %}
+    // A list that began with the cursor of the previous page goes on backwards.
+    if ((maybeObj(this.options.{{ location }}) as Record<string, unknown>)[{{ page.names.previous_cursor_param | js }}] != null) {
+      const previous = {{ page.reads.previous_cursor }};
+      if (!previous) {
+        return null;
+      }
+
+      return {
+      ...this.options,
+      {{ location }}: {{ with_param(page, page.names.previous_cursor_param, "previous") }},
+    };
+    }
+
+{% endif %}
+    const cursor = {{ page.reads.get("next_cursor", "null") }};
+    if (!cursor) {
+      return null;
+    }
+
+    return {
+      ...this.options,
+      {{ location }}: {{ with_param(page, page.names.cursor_param, "cursor") }},
+    };
+{% elif page.kind == "cursor_id" %}
+    const items = this.getPaginatedItems();
+{% if page.names.previous_cursor_id_param %}
+    // A list that began before an item goes on backwards, before the first item of each page.
+    const backwards = (maybeObj(this.options.{{ location }}) as Record<string, unknown>)[{{ page.names.previous_cursor_id_param | js }}] != null;
+    const id = (items[backwards ? 0 : items.length - 1] as any){{ page.item_id | chain(true) }};
+    if (!id) {
+      return null;
+    }
+
+    if (backwards) {
+      return {
+      ...this.options,
+      {{ location }}: {{ with_param(page, page.names.previous_cursor_id_param, "id") }},
+    };
+    }
+{% else %}
+    const id = (items[items.length - 1] as any){{ page.item_id | chain(true) }};
+    if (!id) {
+      return null;
+    }
+{% endif %}
+
+    return {
+      ...this.options,
+      {{ location }}: {{ with_param(page, page.names.cursor_id_param, "id") }},
+    };
+{% elif page.kind == "offset" %}
+    const sent = maybeObj(this.options.{{ location }}) as Record<string, unknown>;
+    const offset = Number(sent[{{ page.names.offset_param | js }}] ?? 0);
+{% if "offset_start" in page.reads %}
+    // The response says where the next page starts, or the next page starts after this page's items.
+    const next = Number({{ page.reads.offset_start }} ?? offset + this.getPaginatedItems().length);
+{% else %}
+    const next = offset + this.getPaginatedItems().length;
+{% endif %}
+{% if "total" in page.reads %}
+
+    const total = {{ page.reads.total }};
+    if (total != null && next >= total) {
+      return null;
+    }
+{% endif %}
+
+    // A next page that starts where this page started would be this page again.
+    if (next === offset) {
+      return null;
+    }
+
+    return {
+      ...this.options,
+      {{ location }}: {{ with_param(page, page.names.offset_param, "next", spread="sent") }},
+    };
+{% elif page.kind == "page_number" %}
+    const sent = maybeObj(this.options.{{ location }}) as Record<string, unknown>;
+{% if "current_page" in page.reads %}
+    const current = Number({{ page.reads.current_page }} ?? sent[{{ page.names.page_param | js }}] ?? 1);
+{% else %}
+    const current = Number(sent[{{ page.names.page_param | js }}] ?? 1);
+{% endif %}
+{% if "total_pages" in page.reads %}
+    const total = {{ page.reads.total_pages }};
+    if (total != null && current >= total) {
+      return null;
+    }
+{% endif %}
+
+    return {
+      ...this.options,
+      {{ location }}: {{ with_param(page, page.names.page_param, "current + 1", spread="sent") }},
+    };
+{% elif page.kind == "cursor_url" %}
+    const url = {{ page.reads.get("cursor_url", "null") }};
+    if (!url) {
+      return null;
+    }
+
+    // The URL of the next page is resolved against the URL of this page, as a URL in a response is, and sends the other parameters of this page's request with its own.
+    const next = new URL(String(url), this.requestURL());
+    const named = new Set(next.searchParams.keys());
+    const query = Object.entries(maybeObj(this.options.query)).filter(([key]) => !named.has(key));
+
+    return { ...this.options, path: next.toString(), query: Object.fromEntries(query) };
+{% else %}
+    return null;
+{% endif %}
+  }
+}
+{% endfor %}

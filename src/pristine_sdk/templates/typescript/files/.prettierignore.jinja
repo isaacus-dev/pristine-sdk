@@ -1,0 +1,10 @@
+CHANGELOG.md
+/.pristine-sdk.json
+/ecosystem-tests/*/**
+/node_modules
+/deno@% if upload_spec %@
+/openapi.yaml@% endif %@@% if pnpm %@
+/pnpm-lock.yaml@% endif %@
+
+# don't format tsc output, will break source maps
+/dist
