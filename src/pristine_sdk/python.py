@@ -65,6 +65,7 @@ from pristine_sdk.spec import (
     _PYTHON_CLIENT_MEMBERS,
     _refuse_helper_clashes,
 )
+from pristine_sdk.merge import _is_safe_path
 
 import jinja2
 import orjson
@@ -5078,13 +5079,17 @@ class _Generator:
             else:
                 body = f"{example['variable']} = {call}\nprint({example['shown']})"
 
-            blocks.append(f"```python\n{head}{body}\n```")
+            blocks.append(f"{head}{body}\n")
 
-        # The programs are formatted as the README's examples are, as blocks of one Markdown file.
+        # Each sample is formatted as its own Python file at 100 characters, the width documentation examples use, so triple backticks inside an example string cannot corrupt splitting.
+        sample_files = {f"sample_{index}.py": block for index, block in enumerate(blocks)}
         formatted = _format_files(
-            {"samples.md": "\n\n".join(blocks) + "\n"}, produced=set(), pyproject="", version=_ruff_version()
-        )["samples.md"]
-        programs = [block.split("\n```", 1)[0] for block in formatted.split("```python\n")[1:]]
+            sample_files,
+            produced=set(),
+            pyproject="[tool.ruff]\nline-length = 100\n",
+            version=_ruff_version(),
+        )
+        programs = [formatted[f"sample_{index}.py"].rstrip("\n") for index in range(len(blocks))]
 
         return {
             (endpoint.verb, endpoint.route): self.api.with_example_name(program)
@@ -5944,6 +5949,9 @@ def _format_files(files: dict[str, str], *, produced: set[str], pyproject: str, 
         python_paths = [path for path in files if path.endswith(".py")]
 
         for path in python_paths:
+            if not _is_safe_path(path):
+                raise RuntimeError(f"{path!r} is not a relative path inside the SDK repository.")
+
             (root / path).parent.mkdir(parents=True, exist_ok=True)
             (root / path).write_text(files[path], encoding="utf-8")
 

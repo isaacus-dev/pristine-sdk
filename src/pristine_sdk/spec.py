@@ -15099,7 +15099,15 @@ class _Api:
             raise ValueError("A custom license needs its `name` and `contents`.")
 
         if isinstance(chosen, dict):
-            extension = chosen.get("extension", "").lstrip(".")
+            raw_extension = chosen.get("extension", "")
+
+            if not isinstance(raw_extension, str):
+                raise ValueError("`settings.license.extension` must be a string.")
+
+            extension = raw_extension.lstrip(".")
+
+            if extension and (not re.fullmatch(r"[A-Za-z0-9._-]+", extension) or ".." in extension):
+                raise ValueError(f"Invalid license extension: {raw_extension!r}.")
 
             return chosen["name"], f"LICENSE.{extension}" if extension else "LICENSE", chosen["contents"]
 

@@ -54,6 +54,7 @@ from pristine_sdk.spec import (
     _refuse_helper_clashes,
     _TYPESCRIPT_CLIENT_MEMBERS,
 )
+from pristine_sdk.merge import _is_safe_path
 from pristine_sdk.python import (
     _number,
     _Output,
@@ -5385,6 +5386,9 @@ def _prettier(
         (root / ".prettierignore").write_text(ignore, encoding="utf-8")
 
         for path, text in files.items():
+            if not _is_safe_path(path):
+                raise RuntimeError(f"{path!r} is not a relative path inside the SDK repository.")
+
             (root / path).parent.mkdir(parents=True, exist_ok=True)
             (root / path).write_text(text, encoding="utf-8")
 

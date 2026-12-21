@@ -127,8 +127,11 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     for path, mode in output.modes.items():
-        if (arguments.sdk / path).is_file():
-            (arguments.sdk / path).chmod(int(mode[-3:], 8))
+        target = arguments.sdk / path
+        folders = [arguments.sdk.joinpath(*Path(path).parts[:depth]) for depth in range(1, len(Path(path).parts))]
+
+        if not target.is_symlink() and not any(folder.is_symlink() for folder in folders) and target.is_file():
+            target.chmod(int(mode[-3:], 8))
 
     for path in outcome.kept:
         print(f"kept hand edits: {path}")

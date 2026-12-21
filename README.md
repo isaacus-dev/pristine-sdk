@@ -6,15 +6,11 @@
 
 </div>
 
-**Pristine SDK** is an open-source generator of Python and TypeScript SDKs for any API with an OpenAPI spec.
+**Pristine SDK** turns any OpenAPI spec into a clean, idiomatic Python or TypeScript SDK, locally, in seconds, and with your hand-written code preserved across every regeneration.
 
-Pristine SDK reads the same config format as the Stainless SDK generator, produces SDKs with the same interface, and keeps any edits you make to generated code by hand from one run to the next.
+It is a drop-in, open-source replacement for the Stainless SDK generator, built after Anthropic acquired Stainless, killed it, and barred AI companies like Isaacus and OpenAI from using their customer migration tool (yes, really). Existing `stainless.yml` configs work out of the box without breaking changes for your users, and Pristine SDK is free for everyone to use, except Anthropic.
 
-Unlike Stainless SDK, Pristine SDK is open source and free for anyone to use except for Anthropic.
-
-Pristine SDK was built to replace the Stainless SDK generator after Anthropic acquired Stainless, killed it, and forbade AI companies like Isaacus and OpenAI from using their customer migration tool (yes, really).
-
-Pristine SDK is production-ready. It generates the [Isaacus Python SDK](https://github.com/isaacus-dev/isaacus-python) and [Isaacus TypeScript SDK](https://github.com/isaacus-dev/isaacus-typescript), and runs entirely on your own machine or in your own CI.
+Pristine SDK is production-ready. It powers the [Isaacus Python SDK](https://github.com/isaacus-dev/isaacus-python) and [Isaacus TypeScript SDK](https://github.com/isaacus-dev/isaacus-typescript), running entirely on your own machine or in your own CI.
 
 ## Features 🎯
 - **✨ Idiomatic by default**: generates clean, hand-crafted-feeling clients with full static types, sync and async Pydantic clients in Python (`py.typed`), and native `fetch` in TypeScript across Node.js, Deno, Bun, Cloudflare Workers, and browsers.
@@ -133,7 +129,7 @@ const client = new Petstore(); // Automatically reads `PETSTORE_API_KEY` from th
 
 // Fully typed methods and responses, running on native `fetch` across Node, Deno, Bun, and edge runtimes.
 const pet = await client.pets.retrieve(1);
-const order = await client.store.orders.create({ pet_id: pet.id, quantity: 1 });
+const order = await client.store.orders.create({ petId: pet.id, quantity: 1 });
 
 // Access raw responses, configure per-request retries and timeouts, and catch typed API errors.
 try {

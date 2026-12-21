@@ -626,7 +626,18 @@ def _generate(spec: bytes, config: bytes, *, version: str = "0.0.1") -> _Output:
         raise ValueError(f"Pristine SDK does not write code samples for {', '.join(unknown)}.")
 
     base = "openapi.json" if spec.lstrip().startswith(b"{") else "openapi.yml"
-    layout = cast("dict[str, dict[str, list[str]]]", options.get("files") or {})
+    raw_layout = options.get("files") or {}
+
+    if not isinstance(raw_layout, dict) or not all(
+        isinstance(path, str)
+        and isinstance(entry, dict)
+        and isinstance(entry.get("with"), list)
+        and all(isinstance(item, str) for item in entry["with"])
+        for path, entry in raw_layout.items()
+    ):
+        raise ValueError("`targets.openapi.options.files` must map file paths to mappings with a `with` list.")
+
+    layout = cast("dict[str, dict[str, list[str]]]", raw_layout)
 
     if not layout:
         layout = {base: {"with": []}}

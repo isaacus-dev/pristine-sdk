@@ -36,12 +36,16 @@ class _Outcome(msgspec.Struct):
 def _is_safe_path(path: str) -> bool:
     """Return whether a path is a relative POSIX path inside the SDK repository."""
 
+    parts = PurePosixPath(path).parts
+
     return (
         bool(path)
         and "\\" not in path
+        and "\0" not in path
         and not PurePosixPath(path).is_absolute()
         and not Path(path).is_absolute()
-        and ".." not in PurePosixPath(path).parts
+        and bool(parts)
+        and not any(part in (".", "..", ".git") for part in parts)
     )
 
 
@@ -81,10 +85,13 @@ def _read_record(sdk: Path, *, base_ref: str | None) -> tuple[dict[str, str], di
                 _is_safe_path(path) and isinstance(lines, list) and all(isinstance(line, str) for line in lines)
                 for path, lines in cast("dict[str, object]", files).items()
             )
-            and all(isinstance(digest, str) for digest in cast("dict[str, object]", conflicts).values())
             and all(
-                isinstance(lines, list) and all(isinstance(line, str) for line in lines)
-                for lines in cast("dict[str, object]", marks).values()
+                _is_safe_path(path) and isinstance(digest, str)
+                for path, digest in cast("dict[str, object]", conflicts).items()
+            )
+            and all(
+                _is_safe_path(path) and isinstance(lines, list) and all(isinstance(line, str) for line in lines)
+                for path, lines in cast("dict[str, object]", marks).items()
             )
         ):
             raise RuntimeError(
@@ -100,7 +107,18 @@ def _read_record(sdk: Path, *, base_ref: str | None) -> tuple[dict[str, str], di
     if base_ref is None:
         return {}, {}, {}
 
-    ls_tree = subprocess.run(["git", "-C", str(sdk), "ls-tree", "-r", "-z", base_ref], capture_output=True)
+    resolved = subprocess.run(
+        ["git", "-C", str(sdk), "rev-parse", "--verify", "--end-of-options", f"{base_ref}^{{tree}}"],
+        capture_output=True,
+    )
+
+    if resolved.returncode:
+        raise RuntimeError(
+            f"git cannot list the files of {base_ref}: {resolved.stderr.decode('utf-8', 'replace').strip()}"
+        )
+
+    tree = resolved.stdout.decode("utf-8", "replace").strip()
+    ls_tree = subprocess.run(["git", "-C", str(sdk), "ls-tree", "-r", "-z", tree], capture_output=True)
 
     if ls_tree.returncode:
         raise RuntimeError(
@@ -109,16 +127,16 @@ def _read_record(sdk: Path, *, base_ref: str | None) -> tuple[dict[str, str], di
 
     # Each entry is the file's mode, type, and object, then a tab and its path.
     entries = [entry.split("\t", 1) for entry in ls_tree.stdout.decode("utf-8", "surrogateescape").split("\0") if entry]
-    names = [
-        name
+    blobs = [
+        (details.split(" ")[2], name)
         for details, name in entries
         if details.split(" ")[:2] in (["100644", "blob"], ["100755", "blob"]) and "\n" not in name
     ]
 
-    # A single `git cat-file` returns every file of the ref, each as a header line with its size, then its contents and a newline. `ls-tree` names each file relative to the SDK's root, which `./` keeps where that root is a folder inside the repository.
+    # A single `git cat-file` returns every file of the ref, each as a header line with its size, then its contents and a newline.
     cat_file = subprocess.run(
         ["git", "-C", str(sdk), "cat-file", "--batch"],
-        input="".join(f"{base_ref}:./{name}\n" for name in names).encode("utf-8", "surrogateescape"),
+        input="".join(f"{oid}\n" for oid, _ in blobs).encode("utf-8", "surrogateescape"),
         capture_output=True,
     )
 
@@ -132,7 +150,7 @@ def _read_record(sdk: Path, *, base_ref: str | None) -> tuple[dict[str, str], di
     texts: dict[str, str] = {}
     offset = 0
 
-    for name in names:
+    for _, name in blobs:
         header_end = batch.index(b"\n", offset)
         header = batch[offset:header_end]
 
@@ -210,7 +228,7 @@ def _marks(merged: str, versions: tuple[str, ...]) -> list[str]:
 
     A mark that one of `versions`, the files merged, already has is left out, as it is text of the file, such as a guide that shows a conflict, rather than a place the merge wrote a conflict."""
 
-    lines = merged.splitlines(keepends=True)
+    lines = merged.replace("\r\n", "\n").splitlines(keepends=True)
     present = {run for version in versions for run in _runs(version)}
     marks: list[str] = []
 
@@ -257,7 +275,11 @@ def _apply(
     unresolved: list[str] = []
 
     for path in sorted(last_marks):
-        if (sdk / path).is_file() and not _runs(_read(sdk / path)).isdisjoint(last_marks[path]):
+        target = sdk / path
+        folders = [sdk.joinpath(*Path(path).parts[:depth]) for depth in range(1, len(Path(path).parts))]
+        symlinked = target.is_symlink() or any(folder.is_symlink() for folder in folders)
+
+        if not symlinked and target.is_file() and not _runs(_read(target)).isdisjoint(last_marks[path]):
             unresolved.append(path)
 
     if unresolved:
@@ -292,7 +314,12 @@ def _apply(
                 writes[path] = new
 
                 # A folder or symbolic link in the file's place is reported where the file is written.
-                if base is not None and not target.exists() and not target.is_symlink():
+                if (
+                    base is not None
+                    and not symlinked
+                    and not target.exists()
+                    and not any(folder.is_file() for folder in folders)
+                ):
                     collisions.append(path)
                     conflicts[path] = ""
                     messages.append(

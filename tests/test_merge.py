@@ -395,9 +395,29 @@ def test_produced_file_in_keep_is_still_merged(tmp_path: Path) -> None:
 
 
 def test_unsafe_output_paths_are_rejected(tmp_path: Path) -> None:
-    for bad in ("../escape.py", "/tmp/escape.py", "a/../../escape.py", "a\\b.py", ""):
+    for bad in ("../escape.py", "/tmp/escape.py", "a/../../escape.py", "a\\b.py", "", ".", ".git/hooks/pre-commit"):
         with pytest.raises(RuntimeError, match="is not a relative path inside the SDK repository"):
             _apply({bad: "x\n"}, sdk=tmp_path)
+
+
+def test_unsafe_marks_paths_in_record_are_rejected(tmp_path: Path) -> None:
+    (tmp_path / _RECORD).write_bytes(
+        orjson.dumps({"files": {}, "conflicts": {}, "marks": {"../escape.py": ["<<<<<<< hand edits\n"]}})
+    )
+
+    with pytest.raises(RuntimeError, match="is not the record of a run of Pristine SDK"):
+        _apply({"x.py": "a\n"}, sdk=tmp_path)
+
+
+def test_crlf_unresolved_conflict_is_still_detected(tmp_path: Path) -> None:
+    _apply({"x.bat": "a\r\nb\r\nc\r\n"}, sdk=tmp_path)
+    (tmp_path / "x.bat").write_bytes(b"hand\r\nb\r\nc\r\n")
+    outcome = _apply({"x.bat": "new\r\nb\r\nc\r\n"}, sdk=tmp_path)
+
+    assert outcome.collisions == ["x.bat"]
+
+    with pytest.raises(RuntimeError, match=r"Resolve the conflicts from the last run first: x\.bat\."):
+        _apply({"x.bat": "new\r\nb\r\nc\r\n"}, sdk=tmp_path)
 
 
 def test_symlinks_are_blocked_and_never_overwritten(tmp_path: Path) -> None:
