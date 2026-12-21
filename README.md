@@ -2,7 +2,7 @@
 
 # Pristine SDK ✨
 
-<a href="https://pypi.org/project/pristine-sdk/"><img src="https://img.shields.io/pypi/v/pristine-sdk" alt="PyPI version" /></a> <a href="https://github.com/isaacus-dev/pristine-sdk/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/isaacus-dev/pristine-sdk/ci.yml?branch=main" alt="Build status"></a> <a href="https://github.com/isaacus-dev/pristine-sdk/blob/main/LICENSE"><img src="https://img.shields.io/github/license/isaacus-dev/pristine-sdk" alt="License"></a>
+<a href="https://pypi.org/project/pristine-sdk/"><img src="https://img.shields.io/pypi/v/pristine-sdk" alt="PyPI version" /></a> <a href="https://github.com/isaacus-dev/pristine-sdk/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/isaacus-dev/pristine-sdk/ci.yml?branch=main" alt="Build status"></a> <a href="https://github.com/isaacus-dev/pristine-sdk/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MITNC--1.0-blue" alt="License"></a>
 
 </div>
 
@@ -17,12 +17,13 @@ Pristine SDK was built to replace the Stainless SDK generator after Anthropic ac
 Pristine SDK is production-ready. It generates the [Isaacus Python SDK](https://github.com/isaacus-dev/isaacus-python) and [Isaacus TypeScript SDK](https://github.com/isaacus-dev/isaacus-typescript), and runs entirely on your own machine or in your own CI.
 
 ## Features 🎯
+- **✨ Idiomatic by default**: generates clean, hand-crafted-feeling clients with full static types, sync and async Pydantic clients in Python (`py.typed`), and native `fetch` in TypeScript across Node.js, Deno, Bun, Cloudflare Workers, and browsers.
 - **🔁 Stainless-compatible**: existing `stainless.yml` configs work out of the box, letting you migrate Stainless-generated SDKs without breaking changes for your users.
 - **✍️ Hand edits preserved**: generated files are merged into your repository using Git's three-way merge, so custom code survives every regeneration and is never silently overwritten.
-- **🧰 Batteries included**: generated SDKs ship with typed clients and models, automatic retries, timeouts, pagination, file uploads, streaming, test suites, and CI/CD release workflows.
+- **🧰 Batteries included**: generated SDKs ship with typed models, status-specific error classes, automatic retries with exponential backoff, configurable timeouts, auto-paginating iterators, file uploads, SSE streaming, unit tests, and CI/CD release workflows.
 - **⚡ Fast**: generates a complete SDK for the [Swagger Petstore](https://petstore3.swagger.io/) in under four seconds.
 - **🏠 Self-hosted**: runs completely locally or in your own CI, with no accounts, hosted services, or API keys required.
-- **📚 Docs-friendly**: can also output your OpenAPI spec enriched with SDK code samples (`x-codeSamples`) for API documentation sites.
+- **📚 Docs-friendly**: supports OpenAPI spec transforms and outputs code samples (`x-codeSamples` and `x-readme`) for Mintlify, ReadMe, Redocly, Bump.sh, and GitBook.
 - **🔓 Free and open source**: anyone can use and contribute to Pristine SDK, except for Anthropic.
 
 ## Setup 📦
@@ -98,15 +99,51 @@ pristine-sdk python --spec openapi.json --config pristine-sdk.yml --sdk petstore
 pristine-sdk typescript --spec openapi.json --config pristine-sdk.yml --sdk petstore-typescript
 ```
 
-Each directory will now contain a complete SDK repository, with package files, tests, a README, an API reference, and GitHub Actions workflows for CI and releases. The generated Python SDK can be used like so:
+Each directory will now contain a complete SDK repository, with package files, tests, a README, an API reference, and GitHub Actions workflows for CI and releases.
+
+Here's what the generated **Python** SDK looks like in practice:
 ```python
-from petstore import Petstore
+from petstore import AsyncPetstore, NotFoundError, Petstore
 
 client = Petstore() # Automatically reads `PETSTORE_API_KEY` from the environment.
 
-# Methods are grouped by resource, with subresources nested under their parents.
+# Methods are grouped by resource, with subresources nested under their parents,
+# returning fully typed Pydantic models.
 pet = client.pets.retrieve(1)
-order = client.store.orders.create(pet_id=1, quantity=1)
+order = client.store.orders.create(pet_id=pet.id, quantity=1)
+
+# Override retries or timeouts per request, inspect raw HTTP headers, and catch typed status errors.
+try:
+    response = client.with_options(max_retries=5, timeout=10.0).pets.with_raw_response.retrieve(1)
+    print(response.headers.get("x-request-id"), response.parse())
+except NotFoundError as err:
+    print(err.status_code, err.message)
+
+# An async client with the exact same interface is included out of the box.
+async def fetch_pet() -> None:
+    async with AsyncPetstore() as async_client:
+        pet = await async_client.pets.retrieve(1)
+```
+
+And here's the generated **TypeScript** SDK:
+```ts
+import Petstore from 'petstore';
+
+const client = new Petstore(); // Automatically reads `PETSTORE_API_KEY` from the environment.
+
+// Fully typed methods and responses, running on native `fetch` across Node, Deno, Bun, and edge runtimes.
+const pet = await client.pets.retrieve(1);
+const order = await client.store.orders.create({ pet_id: pet.id, quantity: 1 });
+
+// Access raw responses, configure per-request retries and timeouts, and catch typed API errors.
+try {
+  const { data, response } = await client.pets.retrieve(1, { maxRetries: 5, timeout: 10_000 }).withResponse();
+  console.log(response.headers.get('x-request-id'), data);
+} catch (err) {
+  if (err instanceof Petstore.NotFoundError) {
+    console.log(err.status, err.message);
+  }
+}
 ```
 
 ## Usage 🕹️
