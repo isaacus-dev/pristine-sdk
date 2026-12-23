@@ -58,4 +58,4 @@ else
 fi
 
 # Publish with the appropriate tag
-@% if release.oidc %@npm publish --provenance --access public --tag "$TAG"@% elif pnpm %@pnpm publish --no-git-checks --tag "$TAG"@% else %@yarn publish --tag "$TAG"@% endif %@
+@% if release.oidc %@npm publish --registry https://registry.npmjs.org --provenance --access public --tag "$TAG"@% elif pnpm %@pnpm publish --no-git-checks --tag "$TAG"@% else %@yarn publish --tag "$TAG"@% endif %@
